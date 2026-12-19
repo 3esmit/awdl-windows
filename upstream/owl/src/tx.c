@@ -1,5 +1,6 @@
 /*
  * OWL: an open Apple Wireless Direct Link (AWDL) implementation
+ * Modified 2026-12-19 for awdl-windows: send unicast and multicast data as QoS.
  * Copyright (C) 2018  The Open Wireless Link Project
  * Copyright (C) 2018  Milan Stute
  *
@@ -364,7 +365,12 @@ int ieee80211_init_awdl_action_hdr(uint8_t *buf, const struct ether_addr *src, c
 
 int ieee80211_init_awdl_data_hdr(uint8_t *buf, const struct ether_addr *src, const struct ether_addr *dst,
                                  struct ieee80211_state *state) {
-	return ieee80211_init_awdl_hdr(buf, src, dst, state, IEEE80211_FTYPE_DATA | IEEE80211_STYPE_DATA);
+	/* Use best-effort WMM for both AirDrop discovery and file traffic. */
+	int bytes = ieee80211_init_awdl_hdr(buf, src, dst, state,
+	                                    IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA);
+	buf[bytes] = 0;
+	buf[bytes + 1] = 0;
+	return bytes + IEEE80211_QOS_CTL_LEN;
 }
 
 int llc_init_awdl_hdr(uint8_t *buf) {

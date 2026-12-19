@@ -1,4 +1,5 @@
 """Build pinned OWL with installed Clang and Windows SDK; no driver/runtime activation."""
+# Modified 2026-12-19 for awdl-windows: probe the target's bitfield option.
 import argparse
 import hashlib
 import json
@@ -42,12 +43,19 @@ def main():
         with tempfile.TemporaryDirectory(prefix='winawdl-clang-') as tmp:
             temp=Path(tmp);objects={}
             common=[compiler,'-target','x86_64-pc-windows-msvc','-std=gnu11','-fms-extensions','-fms-runtime-lib=static','-D_CRT_SECURE_NO_WARNINGS','-DWIN32_LEAN_AND_MEAN=','-DNOMINMAX=']
+            # Clang 22 rejects -mno-ms-bitfields on the MSVC target. Keep it
+            # where supported. The serialized-frame tests run in both cases.
+            probe = subprocess.run([*common, '-mno-ms-bitfields', '-x', 'c', '-c', '-', '-o', temp/'layout.obj'],
+                                   input=b'struct layout { unsigned int bit:1; }; struct layout probe;\n',
+                                   env=env, cwd=temp, capture_output=True, timeout=15)
+            bitfields = ['-mno-ms-bitfields'] if probe.returncode == 0 else []
+            report['bitfield_flags'] = bitfields
             for p in includes:common+=['-isystem',p]
             def compile(p,compat=True,strict=False):
                 key=str(p.relative_to(repo));obj=temp/(key.replace('/','_').replace('\\','_')+'.obj')
                 cmd=common+['-c',p,'-o',obj,'-I',source/'win']
                 if compat:
-                    cmd+=['-include',source/'compat/owl_win.h','-mno-ms-bitfields']
+                    cmd+=['-include',source/'compat/owl_win.h',*bitfields]
                     for inc in [source/'compat/msvc',source/'compat',owl/'src',owl/'radiotap',owl/'daemon',repo/'radio']:cmd+=['-I',inc]
                     cmd+=['-Dlog_log=__real_log_log' if p==owl/'src/log.c' else '-Dlog_log=__wrap_log_log']
                 if strict:cmd+=['-Wall','-Wextra','-Werror']

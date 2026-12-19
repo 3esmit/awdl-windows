@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Modified 2026-12-19 for awdl-windows: check the QoS header and LLC offset. */
 /* Run the actual OWL event callback, queue and serializer with deterministic
  * time and a recording I/O boundary. No radio, adapter or event loop opens. */
 #include <stdio.h>
@@ -22,7 +23,9 @@ static void expect(int ok, const char *why) {
 int wlan_send(const struct io_state *io, const uint8_t *buf, int len) {
     (void)io;
     /* Check that we really traversed the data serializer to the I/O edge. */
-    expect(len >= 49 && buf[2] < len && buf[buf[2]] == 8,
+    expect(len >= 51 && buf[2] + 28 < len && buf[buf[2]] == 0x88 &&
+           buf[buf[2]+24] == 0 && buf[buf[2]+25] == 0 &&
+           buf[buf[2]+26] == 0xaa && buf[buf[2]+27] == 0xaa && buf[buf[2]+28] == 3,
            "real callback submits an 802.11 data frame");
     ++sent; return len;
 }
@@ -104,6 +107,15 @@ static void run_case(struct awdl_chan channel, unsigned slot, unsigned phase_us,
     awdl_peers_free(s.awdl_state.peers.peers);
 }
 int main(void) {
+    struct ieee80211_state sequence = {0};
+    const struct ether_addr sender = {{2,1,2,3,4,5}}, recipient = {{2,6,7,8,9,10}};
+    uint8_t test_header[32] = {0};
+    int n = ieee80211_init_awdl_data_hdr(test_header, &sender, &recipient, &sequence);
+    expect(n == 26 && test_header[0] == 0x88 && test_header[24] == 0 && test_header[25] == 0,
+           "unicast AWDL uses best effort QoS");
+    n = ieee80211_init_awdl_action_hdr(test_header, &sender, &recipient, &sequence);
+    expect(n == 24 && test_header[0] == 0xd0, "management headers unchanged");
+
     run_case(CHAN_OPCLASS_6,8,0,0,3*0.001024,"channel6 leading edge waits three TU");
     run_case(CHAN_OPCLASS_6,8,2*1024,0,0.001024,"channel6 retains three-TU leading guard");
     run_case(CHAN_OPCLASS_6,8,3*1024,1,-1,"channel6 opens at three TU");
