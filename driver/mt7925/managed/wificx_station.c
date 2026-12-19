@@ -6,16 +6,10 @@
 #include "managed_station.h"
 #include "scan.h"
 #include "wificx_tasks.h"
+#include "wificx_packets.h"
 
 static EVT_WIFI_DEVICE_CREATE_ADAPTER MtCxCreateStation;
 static EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE MtCxCreateWifiDirect;
-static EVT_NET_ADAPTER_CREATE_TXQUEUE MtCxCreateTxQueue;
-static EVT_NET_ADAPTER_CREATE_RXQUEUE MtCxCreateRxQueue;
-static EVT_PACKET_QUEUE_ADVANCE MtCxDiscardTx;
-static EVT_PACKET_QUEUE_ADVANCE MtCxNoRx;
-static EVT_PACKET_QUEUE_CANCEL MtCxCancelTx;
-static EVT_PACKET_QUEUE_CANCEL MtCxCancelRx;
-static EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED MtCxQueueNotification;
 
 NTSTATUS MtCxConfigureDeviceInit(PWDFDEVICE_INIT init)
 {
@@ -27,6 +21,8 @@ NTSTATUS MtCxInitializeDevice(WDFDEVICE device)
 {
     WIFI_DEVICE_CONFIG config;
     NTSTATUS status = MtCxTaskInitialize(device);
+    if (!NT_SUCCESS(status)) return status;
+    status=MtCxPacketsInitialize(device);
     if (!NT_SUCCESS(status)) return status;
     WIFI_DEVICE_CONFIG_INIT(&config, WDI_VERSION_LATEST, MtCxTaskCommand,
                             MtCxCreateStation, MtCxCreateWifiDirect);
@@ -121,6 +117,8 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterInitSetDatapathCallbacks(init, &queues);
     status = NetAdapterCreate(init, WDF_NO_OBJECT_ATTRIBUTES, &adapter);
     if (!NT_SUCCESS(status)) return status;
+    status=MtCxPacketsBindAdapter(device,adapter);
+    if (!NT_SUCCESS(status)) return status;
     status = WifiAdapterInitialize(adapter);
     if (!NT_SUCCESS(status)) return status;
     port = WifiAdapterGetPortId(adapter);
@@ -132,7 +130,7 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterSetCurrentLinkLayerAddress(adapter, &mac);
     NetAdapterSetLinkLayerMtuSize(adapter, 1500);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1);
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, 1514, 1);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, MT_STATION_EAPOL_ETH_BYTES+4u, 1);
     NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&disconnected);
     NetAdapterSetLinkState(adapter, &disconnected);
@@ -147,60 +145,4 @@ static NTSTATUS MtCxCreateWifiDirect(WDFDEVICE device, WIFIDIRECT_DEVICE_INIT *i
     UNREFERENCED_PARAMETER(device);
     UNREFERENCED_PARAMETER(init);
     return STATUS_NOT_SUPPORTED;
-}
-
-static VOID MtCxReturnUnsent(const NET_RING_COLLECTION *rings)
-{
-    NET_RING *packets = NetRingCollectionGetPacketRing(rings);
-    NET_RING *fragments = NetRingCollectionGetFragmentRing(rings);
-    while (packets->BeginIndex != packets->EndIndex) {
-        NetRingGetPacketAtIndex(packets, packets->BeginIndex)->Ignore = 1;
-        packets->BeginIndex = NetRingIncrementIndex(packets, packets->BeginIndex);
-    }
-    fragments->BeginIndex = fragments->EndIndex;
-}
-
-static VOID MtCxDiscardTx(NETPACKETQUEUE queue)
-{
-    /* No traffic can be sent while the link is reported disconnected. */
-    MtCxReturnUnsent(NetTxQueueGetRingCollection(queue));
-}
-
-static VOID MtCxCancelTx(NETPACKETQUEUE queue)
-{
-    MtCxDiscardTx(queue);
-}
-
-static VOID MtCxNoRx(NETPACKETQUEUE queue)
-{
-    UNREFERENCED_PARAMETER(queue);
-}
-
-static VOID MtCxCancelRx(NETPACKETQUEUE queue)
-{
-    MtCxReturnUnsent(NetRxQueueGetRingCollection(queue));
-}
-
-static VOID MtCxQueueNotification(NETPACKETQUEUE queue, BOOLEAN enabled)
-{
-    UNREFERENCED_PARAMETER(queue);
-    UNREFERENCED_PARAMETER(enabled);
-}
-
-static NTSTATUS MtCxCreateTxQueue(NETADAPTER adapter, NETTXQUEUE_INIT *init)
-{
-    NET_PACKET_QUEUE_CONFIG config;
-    NETPACKETQUEUE queue;
-    UNREFERENCED_PARAMETER(adapter);
-    NET_PACKET_QUEUE_CONFIG_INIT(&config, MtCxDiscardTx, MtCxQueueNotification, MtCxCancelTx);
-    return NetTxQueueCreate(init, WDF_NO_OBJECT_ATTRIBUTES, &config, &queue);
-}
-
-static NTSTATUS MtCxCreateRxQueue(NETADAPTER adapter, NETRXQUEUE_INIT *init)
-{
-    NET_PACKET_QUEUE_CONFIG config;
-    NETPACKETQUEUE queue;
-    UNREFERENCED_PARAMETER(adapter);
-    NET_PACKET_QUEUE_CONFIG_INIT(&config, MtCxNoRx, MtCxQueueNotification, MtCxCancelRx);
-    return NetRxQueueCreate(init, WDF_NO_OBJECT_ATTRIBUTES, &config, &queue);
 }

@@ -116,7 +116,8 @@ def build(vc, sdk, version, out, station=None):
         if station:
             firmware, license_bytes, firmware_bundle = station_firmware(work, *station)
             inputs.extend(SOURCE / "managed" / name for name in (
-                "wificx_station.c", "wificx_tasks.c", "scan.c", "wdi_connect.c", "wdi_tlv_memory.cpp"))
+                "wificx_station.c", "wificx_tasks.c", "wificx_packets.c", "scan.c", "wdi_connect.c",
+                "wdi_tlv_memory.cpp"))
             inputs.append(firmware)
             (result / "LICENCE.mediatek").write_bytes(license_bytes)
         objects = []

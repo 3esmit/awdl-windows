@@ -7,6 +7,7 @@
 #include "scan.h"
 #include "wdi_connect.h"
 #include "wificx_tasks.h"
+#include "wificx_packets.h"
 
 C_ASSERT(MT_SCAN_BSSID == WDI_TLV_BSSID);
 C_ASSERT(MT_SCAN_SSID == WDI_TLV_SSID);
@@ -92,6 +93,7 @@ VOID MtCxQuiesceTasks(WDFDEVICE device)
     scan->cancelled = TRUE;
     WdfSpinLockRelease(scan->lock);
     WdfWorkItemFlush(scan->work);
+    MtCxPacketsStop(device);
 }
 
 static uint32_t le16(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8;}
@@ -230,11 +232,12 @@ static BOOLEAN MtCxTaskCancelled(MT_CX_TASKS *scan)
     return cancelled;
 }
 
-static NTSTATUS MtCxCancelJoin(MT_CX_TASKS *tasks,MT_DEVICE *ctx)
+static NTSTATUS MtCxCancelJoin(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx)
 {
     const ULONGLONG deadline=KeQueryInterruptTime()+500u*10000u;
     LARGE_INTEGER delay;
     delay.QuadPart=-20000;
+    MtCxPacketsStop(device);
     for (;;) {
         int error;
         WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
@@ -262,7 +265,7 @@ static NTSTATUS MtCxCancelJoin(MT_CX_TASKS *tasks,MT_DEVICE *ctx)
     }
 }
 
-static NTSTATUS MtCxAttempt(MT_CX_TASKS *tasks,MT_DEVICE *ctx,const MT_WDI_CANDIDATE *bss,
+static NTSTATUS MtCxAttempt(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,const MT_WDI_CANDIDATE *bss,
     ULONGLONG deadline,BOOLEAN *begun,WDI_ASSOC_STATUS *outcome)
 {
     mt_radio_session *radio=&ctx->radio.session;
@@ -284,6 +287,7 @@ static NTSTATUS MtCxAttempt(MT_CX_TASKS *tasks,MT_DEVICE *ctx,const MT_WDI_CANDI
     ctx->writes_enabled=TRUE;
     error=mt_radio_station_begin(radio,bss->bssid,tasks->connect.ssid,tasks->connect.ssid_bytes,
         bss->beacon,bss->beacon_bytes);
+    if (!error) MtCxPacketsArm(device,radio);
     ctx->writes_enabled=FALSE;
     WdfWaitLockRelease(ctx->lifecycle_lock);
     if (error) return error==MT_INVALID ? STATUS_NOT_SUPPORTED : STATUS_DEVICE_HARDWARE_ERROR;
@@ -345,6 +349,7 @@ static NTSTATUS MtCxNotifyAssociation(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEV
     header->TransactionId=WDI_TRANSACTION_ID_UNSOLICIT;
     status=WdfMemoryCreatePreallocated(WDF_NO_OBJECT_ATTRIBUTES,output,bytes,&view);
     if (NT_SUCCESS(status)) {
+        if (outcome==WDI_ASSOC_STATUS_SUCCESS) MtCxPacketsPrepareAssociation(device);
         WifiDeviceReceiveIndication(device,WDI_INDICATION_ASSOCIATION_RESULT,view);
         WdfObjectDelete(view);
     }
@@ -380,7 +385,7 @@ static NTSTATUS MtCxConnect(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,W
         BOOLEAN begun;
         NTSTATUS indicated,rollback;
         if (until>deadline) until=deadline;
-        status=MtCxAttempt(tasks,ctx,bss,until,&begun,&outcome);
+        status=MtCxAttempt(device,tasks,ctx,bss,until,&begun,&outcome);
         if (NT_SUCCESS(status)) {
             WdfSpinLockAcquire(tasks->lock);
             tasks->finishing=TRUE;
@@ -391,8 +396,11 @@ static NTSTATUS MtCxConnect(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,W
             WdfSpinLockRelease(tasks->lock);
         }
         indicated=MtCxNotifyAssociation(device,tasks,ctx,bss,outcome,begun);
-        if (NT_SUCCESS(status) && NT_SUCCESS(indicated)) return STATUS_SUCCESS;
-        rollback=begun ? MtCxCancelJoin(tasks,ctx) : STATUS_SUCCESS;
+        if (NT_SUCCESS(status) && NT_SUCCESS(indicated)) {
+            MtCxPacketsAssociated(device);
+            return STATUS_SUCCESS;
+        }
+        rollback=begun ? MtCxCancelJoin(device,tasks,ctx) : STATUS_SUCCESS;
         if (!NT_SUCCESS(rollback)) return rollback;
         if (!NT_SUCCESS(indicated)) return indicated;
         if (status==STATUS_CANCELLED || status==STATUS_DEVICE_NOT_READY || status==STATUS_DEVICE_HARDWARE_ERROR)
@@ -424,7 +432,7 @@ static NTSTATUS MtCxPortControl(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *c
     MtCxComplete(request,status,FALSE);
     /* SET_RADIO_STATE ON acknowledges an already running radio. OFF needs
      * a restartable firmware generation and is rejected during admission. */
-    return *started && reset ? MtCxCancelJoin(tasks,ctx) : status;
+    return *started && reset ? MtCxCancelJoin(device,tasks,ctx) : status;
 }
 
 static VOID MtCxFinishTask(WDFDEVICE device,MT_CX_TASKS *tasks,UINT16 indication,

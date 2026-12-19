@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../driver/mt7925/managed/wdi_connect.h"
+#include "../driver/mt7925/managed/wificx_packet_ring.h"
 
 static const TLV_CONTEXT codec={0,WDI_VERSION_2_0_10};
 
@@ -146,12 +147,72 @@ static void reset_requests(void)
     FreeGenerated(bytes);
 }
 
+static void packet_rings(void)
+{
+    DECLSPEC_CACHEALIGN UINT8 fragment_space[sizeof(NET_RING)+4*sizeof(NET_FRAGMENT)]={0};
+    DECLSPEC_CACHEALIGN UINT8 packet_space[sizeof(NET_RING)+4*sizeof(NET_PACKET)]={0};
+    NET_RING *fragments=(NET_RING *)fragment_space,*packets=(NET_RING *)packet_space;
+    NET_PACKET tx={0};
+    NET_FRAGMENT_VIRTUAL_ADDRESS views[4]={0};
+    NET_EXTENSION extension={0};
+    UINT8 ethernet[21]={0};
+    UINT8 first[16]={0},second[16]={0},received[24]={0},copy[MT_STATION_EAPOL_ETH_BYTES]={0};
+    NET_FRAGMENT *fragment;
+    NET_PACKET *rx;
+    ethernet[12]=0x88;ethernet[13]=0x8e;ethernet[14]=2;ethernet[15]=3;ethernet[17]=3;
+    RtlCopyMemory(first+2,ethernet,12);RtlCopyMemory(second+1,ethernet+12,9);
+    views[3].VirtualAddress=first;views[0].VirtualAddress=second;views[1].VirtualAddress=received;
+    extension.Reserved[0]=views;
+    extension.Reserved[1]=(void *)sizeof(views[0]);
+    extension.Enabled=TRUE;
+    fragments->ElementStride=sizeof(NET_FRAGMENT);
+    fragments->NumberOfElements=packets->NumberOfElements=4;
+    fragments->ElementIndexMask=packets->ElementIndexMask=3;
+    fragments->BeginIndex=3;fragments->EndIndex=1;
+    tx.FragmentIndex=3;tx.FragmentCount=2;
+    fragment=NetRingGetFragmentAtIndex(fragments,3);
+    fragment->Capacity=sizeof(first);fragment->ValidLength=12;fragment->Offset=2;
+    fragment=NetRingGetFragmentAtIndex(fragments,0);
+    fragment->Capacity=sizeof(second);fragment->ValidLength=9;fragment->Offset=1;
+    assert(MtCxPostedTx(fragments,&tx));
+    assert(MtCxCopyTx(&extension,fragments,&tx,copy)==sizeof(ethernet));
+    assert(RtlCompareMemory(copy,ethernet,sizeof(ethernet))==sizeof(ethernet));
+    tx.Ignore=1;
+    assert(!MtCxPostedTx(fragments,&tx));
+    tx.Ignore=0;
+    tx.FragmentCount=3;
+    assert(!MtCxPostedTx(fragments,&tx));
+    tx.FragmentCount=2;
+    fragment->ValidLength=16;
+    assert(!MtCxCopyTx(&extension,fragments,&tx,copy));
+    fragment->ValidLength=9;
+    second[1]=8;
+    assert(!MtCxCopyTx(&extension,fragments,&tx,copy));
+
+    packets->ElementStride=sizeof(NET_PACKET);packets->BeginIndex=3;packets->EndIndex=0;
+    fragments->BeginIndex=1;fragments->EndIndex=2;
+    fragment=NetRingGetFragmentAtIndex(fragments,1);
+    fragment->Capacity=sizeof(ethernet);
+    assert(!MtCxCopyRx(&extension,packets,fragments,ethernet,sizeof(ethernet)));
+    assert(packets->BeginIndex==3 && fragments->BeginIndex==1);
+    fragment->Capacity=sizeof(received);
+    rx=NetRingGetPacketAtIndex(packets,3);
+    rx->Layout.Reserved0=7;
+    assert(MtCxCopyRx(&extension,packets,fragments,ethernet,sizeof(ethernet)));
+    assert(rx->Layout.Reserved0==7 && rx->Layout.Layer2Type==NetPacketLayer2TypeEthernet);
+    assert(rx->Layout.Layer2HeaderLength==14 && rx->FragmentIndex==1 && rx->FragmentCount==1);
+    assert(fragment->ValidLength==sizeof(ethernet) && fragment->Offset==0);
+    assert(packets->BeginIndex==0 && fragments->BeginIndex==2);
+    assert(RtlCompareMemory(received,ethernet,sizeof(ethernet))==sizeof(ethernet));
+}
+
 int main(void)
 {
     connect_requests();
     association_notice(WDI_ASSOC_STATUS_SUCCESS);
     association_notice(WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER);
     reset_requests();
-    puts("WiFiCx Connect, association result and reset TLV tests passed.");
+    packet_rings();
+    puts("WiFiCx Connect, association result, reset TLV and EAPOL packet ring tests passed.");
     return 0;
 }
