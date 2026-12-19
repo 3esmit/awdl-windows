@@ -159,7 +159,12 @@ int mt_station_join_observe(mt_station_join *j,const uint8_t *record,uint32_t by
     body=frame+24;bytes-=24+fcs;
     if (j->phase==MT_STATION_AUTH_SENT) {
         if (fc!=0xb0 || le16(body)!=0 || le16(body+2)!=2) return 0;
+        if (bytes>sizeof(j->response)) return 0;
         j->status=(uint16_t)le16(body+4);
+        if (j->status) {
+            j->response_bytes=(uint16_t)bytes;
+            copy(j->response,body,bytes);
+        }
         j->phase=j->status ? MT_STATION_REFUSED : MT_STATION_ASSOC_READY;
     } else {
         if (fc!=0x10 || bytes>sizeof(j->response)) return 0;

@@ -5,7 +5,7 @@
 #include <wificx.h>
 #include "managed_station.h"
 #include "scan.h"
-#include "wificx_scan.h"
+#include "wificx_tasks.h"
 
 static EVT_WIFI_DEVICE_CREATE_ADAPTER MtCxCreateStation;
 static EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE MtCxCreateWifiDirect;
@@ -26,9 +26,9 @@ NTSTATUS MtCxConfigureDeviceInit(PWDFDEVICE_INIT init)
 NTSTATUS MtCxInitializeDevice(WDFDEVICE device)
 {
     WIFI_DEVICE_CONFIG config;
-    NTSTATUS status = MtCxScanInitialize(device);
+    NTSTATUS status = MtCxTaskInitialize(device);
     if (!NT_SUCCESS(status)) return status;
-    WIFI_DEVICE_CONFIG_INIT(&config, WDI_VERSION_LATEST, MtCxScanCommand,
+    WIFI_DEVICE_CONFIG_INIT(&config, WDI_VERSION_LATEST, MtCxTaskCommand,
                             MtCxCreateStation, MtCxCreateWifiDirect);
     return WifiDeviceInitialize(device, &config);
 }
@@ -136,9 +136,9 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&disconnected);
     NetAdapterSetLinkState(adapter, &disconnected);
-    MtCxScanEnablePort(device, (WDI_PORT_ID)port);
+    MtCxEnablePort(device, (WDI_PORT_ID)port);
     status = NetAdapterStart(adapter);
-    if (!NT_SUCCESS(status)) MtCxQuiesceScan(device);
+    if (!NT_SUCCESS(status)) MtCxQuiesceTasks(device);
     return status;
 }
 

@@ -349,6 +349,7 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     WdfWaitLockRelease(ctx->lifecycle_lock);
 #ifdef MT7925_WIFICX
     if (NT_SUCCESS(status)) {
+        MtCxEnableRadio(device);
         status = MtCxPublishCapabilities(device, MtCxRadioConfig.primary, ctx->radio.session.nic.nss);
         /* D0Exit may be skipped when D0Entry fails. Fence the active DMA
          * here before returning an error from the class extension. */
@@ -363,7 +364,7 @@ NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     NTSTATUS status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(target);
 #ifdef MT7925_WIFICX
-    MtCxQuiesceScan(device);
+    MtCxQuiesceTasks(device);
 #endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     mt_runtime_disarm(&ctx->runtime);
@@ -383,7 +384,7 @@ VOID MtSurpriseRemoval(WDFDEVICE device) {
     MT_DEVICE *ctx = MtGetDevice(device);
     InterlockedExchange(&ctx->removed, 1);
 #ifdef MT7925_WIFICX
-    MtCxQuiesceScan(device);
+    MtCxQuiesceTasks(device);
 #endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     mt_runtime_disarm(&ctx->runtime);

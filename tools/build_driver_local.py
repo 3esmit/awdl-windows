@@ -83,11 +83,13 @@ def build(vc, sdk, version, out, station=None):
         driver = STATION_DRIVER
         includes.extend([sdk / "Include" / version / "km/wificx" / WIFICX,
                          sdk / "Include" / version / "km/netcx/kmdf/adapter" / NETADAPTER,
-                         sdk / "Include" / version / "shared/netcx/shared/1.0"])
+                         sdk / "Include" / version / "shared/netcx/shared/1.0",
+                         sdk / "Include" / version / "km/wlan/2.0"])
         libs.extend([sdk / "Lib" / version / "km/x64/wificx" / WIFICX,
-                     sdk / "Lib" / version / "km/x64/netcx/kmdf/adapter" / NETADAPTER])
+                     sdk / "Lib" / version / "km/x64/netcx/kmdf/adapter" / NETADAPTER,
+                     sdk / "Lib" / version / "km/x64/wlan/2.0"])
         defines = ["/DMT7925_WIFICX"]
-        extension_libs = ["wificxstub.lib", "netadaptercxstub.lib"]
+        extension_libs = ["wificxstub.lib", "netadaptercxstub.lib", "WificxTLVGenParse.lib"]
     required = [compiler, linker, *includes, *libs]
     if not station:
         required.append(infverif)
@@ -108,19 +110,20 @@ def build(vc, sdk, version, out, station=None):
         def run(*args):
             subprocess.run(args, cwd=work, env=env, check=True)
 
+        wdk_flags = ["/D_AMD64_", "/D_WIN64", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A00000C",
+                     "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/external:W0",
+                     *("/external:I" + str(p) for p in includes)]
         if station:
             firmware, license_bytes, firmware_bundle = station_firmware(work, *station)
-            inputs.extend(SOURCE / "managed" / name for name in ("wificx_station.c", "wificx_scan.c", "scan.c"))
+            inputs.extend(SOURCE / "managed" / name for name in (
+                "wificx_station.c", "wificx_tasks.c", "scan.c", "wdi_connect.c", "wdi_tlv_memory.cpp"))
             inputs.append(firmware)
             (result / "LICENCE.mediatek").write_bytes(license_bytes)
         objects = []
         for source in inputs:
             obj = source.name + ".obj"
             run(compiler, "/nologo", "/c", "/W4", "/WX", "/kernel", "/Zl", "/GS", "/guard:cf",
-                "/D_AMD64_", "/D_WIN64", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A00000C",
-                "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/external:W0",
-                *defines, "/I" + str(SOURCE),
-                *("/external:I" + str(p) for p in includes), "/Fo" + obj, source)
+                *wdk_flags, *defines, "/I" + str(SOURCE), "/Fo" + obj, source)
             objects.append(obj)
         binary = result / (driver + ".sys")
         run(linker, "/nologo", "/driver:wdm", "/release", "/subsystem:native",
@@ -131,6 +134,23 @@ def build(vc, sdk, version, out, station=None):
         verify_unsigned(binary)
         if station and firmware_bundle not in binary.read_bytes():
             raise ValueError("The linked driver does not contain the complete pinned firmware bundle")
+        if station:
+            # Exercise the same WDK wire codec without loading a driver.
+            test = SOURCE.parents[1] / "tests/mt7925_wdi_connect.c"
+            run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", *wdk_flags, test)
+            run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", *wdk_flags, "/Fowdi_connect_test.obj",
+                SOURCE / "managed/wdi_connect.c")
+            run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", "/DMT_WDI_CODEC_TEST", "/external:W0",
+                *("/external:I" + str(p) for p in (*includes[:1], sdk / "Include" / version / "um",
+                                                   sdk / "Include" / version / "shared",
+                                                   sdk / "Include" / version / "ucrt")),
+                "/Fowdi_tlv_memory_test.obj", SOURCE / "managed/wdi_tlv_memory.cpp")
+            test_libs = [vc / "lib/x64", sdk / "Lib" / version / "um/x64", sdk / "Lib" / version / "ucrt/x64",
+                         sdk / "Lib" / version / "km/x64/wlan/2.0"]
+            run(linker, "/nologo", "/subsystem:console", "/out:wdi_connect_test.exe",
+                *("/libpath:" + str(p) for p in test_libs), "mt7925_wdi_connect.obj",
+                "wdi_connect_test.obj", "wdi_tlv_memory_test.obj", "WificxTLVGenParse.lib", "ntdll.lib")
+            run(work / "wdi_connect_test.exe")
         shutil.copyfile(SOURCE / "LICENSE", result / "LICENSE")
         modes = []
         if not station:
@@ -150,11 +170,11 @@ def build(vc, sdk, version, out, station=None):
             report["station"] = {
                 "country": station[1], "channel": station[2],
                 "firmware_sha256": hashlib.sha256(firmware_bundle).hexdigest(),
-                "wificx": WIFICX, "netadaptercx": NETADAPTER,
+                "wificx": WIFICX, "netadaptercx": NETADAPTER, "offline_wdi_codec_test": "passed",
             }
             report["source_sha256"].update({
                 p.relative_to(SOURCE).as_posix(): digest(p) for p in sorted((SOURCE / "managed").iterdir())
-                if p.suffix in (".c", ".h")
+                if p.suffix in (".c", ".cpp", ".h")
             })
         (result / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         result.rename(out)
