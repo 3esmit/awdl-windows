@@ -1,0 +1,69 @@
+; SPDX-License-Identifier: BSD-3-Clause-Clear
+; Experimental package for a disconnected Windows Wi-Fi station.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=10/13/2026,0.0.1.0
+CatalogFile=mt7925_wificx.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Devices,NTamd64.10.0...26100
+
+[Devices.NTamd64.10.0...26100]
+%Description%=Station,PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00
+
+[DestinationDirs]
+DriverFiles=13
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+mt7925_wificx.sys=1
+
+[Station.NT]
+CopyFiles=DriverFiles
+Characteristics=0x84
+BusType=5
+*IfType=71
+*MediaType=16
+*PhysicalMediaType=9
+AddReg=Station.Network
+
+[DriverFiles]
+mt7925_wificx.sys
+
+[Station.NT.Services]
+AddService=mt7925_wificx,0x00000002,Station.Service
+
+[Station.Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\mt7925_wificx.sys
+
+[Station.NT.Wdf]
+KmdfService=mt7925_wificx,Station.Wdf
+
+[Station.Wdf]
+KmdfLibraryVersion=1.33
+
+[Station.Network]
+HKR,Ndi,Service,0,"mt7925_wificx"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan,ethernet"
+HKR,NetworkInterface,*IfConnectorPresent,0x00010001,1
+HKR,NetworkInterface,*ConnectionType,0x00010001,1
+HKR,NetworkInterface,*DirectionType,0x00010001,0
+HKR,NetworkInterface,*AccessType,0x00010001,2
+HKR,NetworkInterface,*HardwareLoopback,0x00010001,0
+HKR,,NumberOfNetworkInterfaces,0x00010001,1
+
+[Strings]
+Provider="Local MT7925 Development"
+Description="MT7925 experimental WiFiCx station"
+Disk="MT7925 experimental station package"

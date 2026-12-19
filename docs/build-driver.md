@@ -23,7 +23,7 @@ The build checks the native AMD64 image and empty embedded certificate table, th
 
 ## Experimental WiFiCx image
 
-The managed-station target adds WiFiCx and NetAdapterCx to the existing MT7925 KMDF driver. It starts the station from the Windows Plug and Play device and uses its firmware-reported MAC address. The link starts disconnected. The build produces a link-test image without an INF or catalog. Windows still needs a packet path for WPA2 authentication, firmware key installation, and network data, and the AWDL client needs to bind to the managed device. A power cycle also needs support for allocating a new DMA generation.
+The managed-station target adds WiFiCx and NetAdapterCx to the existing MT7925 KMDF driver. It starts the station from the Windows Plug and Play device and uses its firmware-reported MAC address. The link starts disconnected. The default build produces a link-test image without an INF or catalog. The station still needs firmware key installation for WPA2 and a data path for normal traffic, and the AWDL client needs to bind to the managed device. A power cycle also needs support for allocating a new DMA generation.
 
 The WiFiCx scan handler reports measured infrastructure beacons from the configured 5 GHz channel. It accepts a single passive or automatic scan, preserves the current channel, and restores the station receive filter when the scan finishes or is cancelled. Already-queued frames are excluded from new scan results. When the monitor owns the receive queue, the scan observes its output without consuming the queue separately. The radio-state task can acknowledge an already running radio. Radio off and restarting the radio still need a restartable firmware generation. [WiFiCx scan contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/oid-wdi-task-scan)
 
@@ -39,6 +39,8 @@ py -3.11 .\tools\build_driver_local.py --out .\artifacts\wificx `
 ```
 
 This uses the [Microsoft WiFiCx initialization sequence](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/writing-a-wificx-client-driver). The dedicated driver build above remains the hardware test path for the AirDrop preview.
+
+Add `--station-package` to build the experimental network-class INF for the same exact PCI ID. The build runs all three InfVerif modes and the Inf2Cat signability check for Windows 11 24H2 x64 without producing a catalog. This package is for lab testing of the Windows interface during development. The current driver image leaves the link disconnected. [NetAdapterCx INF requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/inf-files-for-netadaptercx-client-drivers)
 
 ## Signing and installation
 

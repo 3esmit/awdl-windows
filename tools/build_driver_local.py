@@ -68,11 +68,12 @@ def station_firmware(work, folder, country, channel):
     return generated, license_bytes, bundle
 
 
-def build(vc, sdk, version, out, station=None):
+def build(vc, sdk, version, out, station=None, station_package=False):
     tools = vc / "bin/Hostx64/x64"
     compiler = tools / "cl.exe"
     linker = tools / "link.exe"
     infverif = sdk / "Tools" / version / "x64/InfVerif.exe"
+    inf2cat = sdk / "bin" / version / "x86/Inf2Cat.exe"
     includes = [vc / "include", *(sdk / "Include" / version / d for d in ("km", "shared", "ucrt")),
                 sdk / "Include/wdf/kmdf" / KMDF]
     libs = [sdk / "Lib" / version / "km/x64", sdk / "Lib/wdf/kmdf/x64" / KMDF]
@@ -91,8 +92,10 @@ def build(vc, sdk, version, out, station=None):
         defines = ["/DMT7925_WIFICX"]
         extension_libs = ["wificxstub.lib", "netadaptercxstub.lib", "WificxTLVGenParse.lib"]
     required = [compiler, linker, *includes, *libs]
-    if not station:
+    if not station or station_package:
         required.append(infverif)
+    if station_package:
+        required.append(inf2cat)
     for path in required:
         if not path.exists():
             raise FileNotFoundError(f"Missing MSVC, SDK or WDK component: {path}")
@@ -154,12 +157,15 @@ def build(vc, sdk, version, out, station=None):
             run(work / "wdi_connect_test.exe")
         shutil.copyfile(SOURCE / "LICENSE", result / "LICENSE")
         modes = []
-        if not station:
+        if not station or station_package:
             inf = result / (driver + ".inf")
-            shutil.copyfile(SOURCE / inf.name, inf)
+            inf_source = SOURCE / "managed" if station else SOURCE
+            shutil.copyfile(inf_source / inf.name, inf)
             modes = ["/w", "/h", "/u"]
             for mode in modes:
                 run(infverif, mode, "/v", inf)
+            if station_package:
+                run(inf2cat, f"/driver:{result}", "/os:10_GE_X64", "/nocat")
         report = {
             "stage": "linked_unsigned_not_installed", "architecture": "AMD64",
             "sdk": version, "kmdf": KMDF, "msvc": vc.name, "infverif": modes,
@@ -172,10 +178,11 @@ def build(vc, sdk, version, out, station=None):
                 "country": station[1], "channel": station[2],
                 "firmware_sha256": hashlib.sha256(firmware_bundle).hexdigest(),
                 "wificx": WIFICX, "netadaptercx": NETADAPTER, "offline_wdi_codec_test": "passed",
+                "experimental_inf": station_package,
             }
             report["source_sha256"].update({
                 p.relative_to(SOURCE).as_posix(): digest(p) for p in sorted((SOURCE / "managed").iterdir())
-                if p.suffix in (".c", ".cpp", ".h")
+                if p.suffix in (".c", ".cpp", ".h") or (station_package and p.suffix == ".inf")
             })
         (result / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         result.rename(out)
@@ -193,6 +200,7 @@ def main():
     parser.add_argument("--station-firmware", type=Path, help="Build the experimental WiFiCx image with pinned firmware")
     parser.add_argument("--station-country", help="Two-letter country code for the experimental image")
     parser.add_argument("--station-channel", type=int, choices=(36, 40, 44, 48, 149, 153, 157, 161, 165))
+    parser.add_argument("--station-package", action="store_true", help="Include and validate the experimental station INF")
     args = parser.parse_args()
     if not args.vc_root or not args.sdk_root:
         parser.error("Set --vc-root and --sdk-root or run in a Visual Studio developer shell")
@@ -201,12 +209,13 @@ def main():
     if args.out.exists():
         parser.error("Choose a fresh output directory")
     station = None
-    if any((args.station_firmware, args.station_country, args.station_channel)):
+    if any((args.station_firmware, args.station_country, args.station_channel, args.station_package)):
         if not args.station_firmware or not args.station_channel or not re.fullmatch("[A-Z]{2}", args.station_country or ""):
             parser.error("Station build needs --station-firmware, --station-country and --station-channel")
         station = (args.station_firmware.resolve(), args.station_country, args.station_channel)
     try:
-        build(args.vc_root.resolve(), args.sdk_root.resolve(), args.sdk_version, args.out.resolve(), station)
+        build(args.vc_root.resolve(), args.sdk_root.resolve(), args.sdk_version, args.out.resolve(),
+              station, args.station_package)
     except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Driver build failed: {exc}\n")
 
