@@ -1,5 +1,7 @@
 # MT7925 PCIe 源码与参考来源
 
+This branch adds an optional [second, unassociated station](../../docs/hardware.md#station-context-experiment) to the imported r36 driver. The original provenance notes below describe the [initial import](https://github.com/3esmit/awdl-windows/tree/d8cf25059c2c1beaebe79cd99ec2cf87649ab39e/driver/mt7925). The INF is unchanged. The experimental kernel source differs from the phone-tested build.
+
 这是当前实机接收组合中的实验性 Windows PCIe 移植，采用独立的 **BSD-3-Clause-Clear** 许可。目录内 `LICENSE` 和文件级版权注记保持原样；本项目的其他许可不替代这里的声明。
 
 上游参考为 [openwrt/mt76](https://github.com/openwrt/mt76)，固定版本：

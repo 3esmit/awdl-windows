@@ -41,7 +41,7 @@ int mt_radio_config_valid(const mt_radio_config *c) {
 int mt_radio_stop(mt_radio_session *s) {
     if (!s || !s->attempted || !s->chip || !s->runtime) return MT_INVALID;
     if (s->stopped) return s->stop_error;
-    s->ready=0;s->channel.monitor=0;s->channel.configured=0;
+    s->ready=0;s->station_context=0;s->channel.monitor=0;s->channel.configured=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -64,7 +64,7 @@ static int live(mt_radio_session *s) {
         !s->channel.configured || !s->channel.monitor)) error=MT_INVALID;
     /* A platform disarm/removal means MMIO may already be inaccessible.
      * Revoke here, leave the platform lifecycle path to fence DMA. */
-    if (error && !r->active) {s->ready=0;if (!s->error) s->error=error;return error;}
+    if (error && !r->active) {s->ready=0;s->station_context=0;if (!s->error) s->error=error;return error;}
     return error ? fail(s,error) : MT_OK;
 }
 int mt_radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
@@ -132,30 +132,67 @@ int mt_radio_channel(mt_radio_session *s,uint32_t primary,uint32_t center,uint32
     int error=live(s);
     if (error) return error;
     if (!sku_channel(primary,center,width)) return MT_INVALID;
+    /* No scheduler yet. A monitor-only retune could strand the station. */
+    if (s->station_context)
+        return primary==s->channel.primary && center==s->channel.center &&
+            width==s->channel.width ? MT_OK : MT_INVALID;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
     error=mt_channel_monitor(&s->channel,primary,center,width);
     return s->channel.fault ? fail(s,error) : error;
 }
-int mt_radio_set_address(mt_radio_session *s,const uint8_t mac[6]) {
-    /* Pinned mt76_connac_mcu_uni_add_dev and mt7925_mcu_del_dev use this
-     * OMAC update, including an already active legacy BSS. Preserve its
-     * index0/link0 and MT7925 band0xff, changing only the own address.
-     */
+static int update_device(mt_mcu_runtime *r,uint8_t index,const uint8_t mac[6]) {
     uint8_t request[16]={0,255,0,0,0,0,12,0,1,0,0,0,0,0,0,0};
-    uint32_t i,any=0,status=0xffffffffu;
+    uint32_t i,status=0xffffffffu;
     int error;
-    if (!mac || (mac[0]&1u)) return MT_INVALID;
-    for (i=0;i<6;++i) any|=mac[i];
-    if (!any) return MT_INVALID;
+    request[0]=index;
+    for (i=0;i<6;++i) request[10+i]=mac[i];
+    error=r->firmware.send(r->firmware.context,MT_MCU_UNI|1u,request,16,1,&status);
+    return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
+}
+static int create_station(mt_radio_session *s) {
+    /* Pinned mt7925_mac_link_bss_add and mt76_connac_mcu_uni_add_dev:
+     * the second non-MLO interface uses OMAC/BSS/WMM 1, link 0 and the
+     * next reserved WCID. MAC initialization already cleared all 20 slots. */
+    mt_mcu_runtime *r=s->runtime;
+    uint8_t bss[36]={0};
+    uint32_t status=0xffffffffu;
+    int error=update_device(r,1,s->nic.mac);
+    if (error) return error;
+    bss[0]=1;bss[6]=32; /* BSS 1, BASIC TLV */
+    bss[8]=1;bss[9]=1;bss[10]=1;bss[11]=255;
+    bss[12]=1;bss[14]=1; /* CONNECTION_INFRA_STA = 0x00010001 */
+    bss[16]=1;bss[17]=1; /* initial BSS state, WMM 1 */
+    bss[24]=MT_MONITOR_WCID-1;bss[30]=MT_MONITOR_WCID-1;
+    error=r->firmware.send(r->firmware.context,MT_MCU_UNI|2u,bss,36,1,&status);
+    return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
+}
+static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
+    uint32_t i,any=0,different=0,permanent=0;
+    int error;
+    if (!s || !mac || (mac[0]&1u) || (!shared && s->station_context)) return MT_INVALID;
+    for (i=0;i<6;++i) {
+        any|=mac[i];different|=mac[i]^s->nic.mac[i];permanent|=s->nic.mac[i];
+    }
+    if (!any || (shared && (!different || !permanent || (s->nic.mac[0]&1u)))) return MT_INVALID;
     error=live(s);
     if (error) return error;
+    if (shared && (s->channel.width!=20 || !mt_channel_permits_tx(&s->channel))) return MT_INVALID;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
-    for (i=0;i<6;++i) request[10+i]=mac[i];
-    error=s->runtime->firmware.send(s->runtime->firmware.context,MT_MCU_UNI|1u,
-        request,16,1,&status);
-    if (!error && status) error=MT_FW_PROTOCOL;
+    /* Free the permanent address on OMAC0 before reserving it for OMAC1.
+     * No partially acknowledged setup may remain usable. */
+    error=update_device(s->runtime,0,mac);
+    if (!error && shared && !s->station_context) {
+        error=create_station(s);
+        if (!error) s->station_context=1;
+    }
     if (!error) snapshot_rx(s,1);
     return error ? fail(s,error) : MT_OK;
+}
+int mt_radio_set_address(mt_radio_session *s,const uint8_t mac[6]) {
+    return set_address(s,mac,0);
+}
+int mt_radio_set_address_with_station(mt_radio_session *s,const uint8_t mac[6]) {
+    return set_address(s,mac,1);
 }
 int mt_radio_receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
     uint8_t *out,uint32_t capacity,uint32_t *length) {

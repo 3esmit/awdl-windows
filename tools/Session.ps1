@@ -8,7 +8,8 @@ param(
     [string] $DaemonHash,
     [string] $DriverHash,
     [ValidateRange(60,600)][int] $Seconds = 300,
-    [switch] $RestartAfterCleanStop
+    [switch] $RestartAfterCleanStop,
+    [switch] $StationContext
 )
 
 $ErrorActionPreference = 'Stop'
@@ -188,6 +189,7 @@ function Start-TimedSession($Source, $Device) {
         $process = @{ WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true }
         $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
             '--channel','6','--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+        if ($StationContext) { $argsRadio += '--station-context' }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $radio = Start-Process @process -FilePath "$folder\winawdl_mt7925.exe" -ArgumentList $argsRadio -RedirectStandardOutput "$folder\radio.log" -RedirectStandardError "$folder\radio.err"
         # PowerShell 5.1 needs a retained handle to report a redirected process's exit code.
@@ -203,8 +205,15 @@ function Start-TimedSession($Source, $Device) {
                 }
             } elseif (!$readyIndex) {
                 if ($timer.Elapsed.TotalSeconds -gt $linkDeadline) { throw 'AWDL adapter startup timed out.' }
-                $readyIndex = Get-ReadyInterface
-                if ($readyIndex) { Write-Output "Ready on awdl0, index $readyIndex. Keep this console open through shutdown." }
+                # The radio confirms the unassociated context only after the daemon sends SET_ADDRESS.
+                if (!$StationContext -or
+                    (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 station context ready \(unassociated\)$' -CaseSensitive -Quiet)) {
+                    $readyIndex = Get-ReadyInterface
+                }
+                if ($readyIndex) {
+                    if ($StationContext) { Write-Output 'Firmware accepted the second station. It is not connected to a router.' }
+                    Write-Output "Ready on awdl0, index $readyIndex. Keep this console open through shutdown."
+                }
             }
             Start-Sleep -Milliseconds 350
         }

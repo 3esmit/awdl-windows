@@ -10,6 +10,7 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     if (!d || !d->runtime || !d->chip) return MT_INVALID;
     if (!available) {
         d->session.ready=0;
+        d->session.station_context=0;
         d->session.channel.monitor=0;d->session.channel.configured=0;
         mt_runtime_disarm(d->runtime);
         return MT_OK; /* Does not claim stop/DMA quiescence. */
@@ -137,8 +138,10 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         if (size!=16 || get32(in)!=1) return MT_INVALID;
         result=mt_radio_channel(&d->session,get32(in+4),get32(in+8),get32(in+12));
     } else if (op==MT_RADIO_ADDRESS) {
-        if (size!=12 || get32(in)!=1 || in[10] || in[11]) return MT_INVALID;
-        result=mt_radio_set_address(&d->session,in+4);
+        if (size!=12 || in[11]) return MT_INVALID;
+        if (get32(in)==1 && !in[10]) result=mt_radio_set_address(&d->session,in+4);
+        else if (get32(in)==2 && in[10]==1) result=mt_radio_set_address_with_station(&d->session,in+4);
+        else return MT_INVALID;
     } else if (op==MT_RADIO_TX) {
         if (size<16 || size>16+MT_TX_PAYLOAD_MAX || get32(in)!=1 || get32(in+12)!=size-16) return MT_INVALID;
         result=mt_radio_transmit(&d->session,in+16,size-16,get32(in+4),get32(in+8),&token);

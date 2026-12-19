@@ -47,7 +47,8 @@ typedef struct mt_radio_device {
  * Result is envelope validation; operation result lives at reply offset8.
  * START: version,bundle_bytes,28-byte config,reserved,complete firmware bundle.
  * CHANNEL: version,primary,center,width. TX: version,rate,no_ack,size,MPDU.
- * ADDRESS: version,MAC6,zero2. STATUS/POLL/STOP: empty.
+ * ADDRESS: v1,MAC6,zero2 or v2,MAC6,1,0 to reserve a station alongside AWDL.
+ * The v2 result covers both firmware contexts. STATUS/POLL/STOP: empty.
  * POLL returns at most one full radio-link RX record.
  * Caller serializes requests, cleanup and PnP; STATUS requires no MMIO.
  */

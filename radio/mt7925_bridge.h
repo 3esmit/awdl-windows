@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified 2026-12-19: require a v2 acknowledgement for the optional station context.
 #pragma once
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <filesystem>
+#include <iostream>
 #include <mutex>
 #include <thread>
 #include "mt7925_codec.h"
@@ -39,6 +41,8 @@ template<class Driver> class Bridge {
   std::mutex io_, policy_;
   uint32_t primary_;
   bool fixed_channel_;
+  bool station_context_;
+  std::ostream& events_;
   std::array<uint8_t,6> source_{}, bssid_{};
   bool identity_=false;
   std::function<bool()> stopping_;
@@ -67,8 +71,11 @@ template<class Driver> class Bridge {
 public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
-         FrameCapture* capture=nullptr):
-    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),stopping_(std::move(stopping)),budget_(budget),capture_(capture){}
+         FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr):
+    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),events_(events),
+    stopping_(std::move(stopping)),budget_(budget),capture_(capture){
+    if(station_context_ && !fixed_channel_)throw std::runtime_error("--station-context requires --fixed-channel");
+  }
   Reply start(const Bytes& request) {
     auto r=call(Start,request);healthy(r);
     if(r.result || r.primary!=primary_ || r.center!=primary_ || r.width!=20)
@@ -89,7 +96,8 @@ public:
   void command(const radio_link_header& h,std::span<const uint8_t> p) {
     if(length(h)!=p.size())throw std::runtime_error("short radio-link command");
     if(h.type==RADIO_LINK_SET_ADDRESS) {
-      retry(Address,address_request(p),-3);
+      retry(Address,address_request(p,station_context_),-3);
+      if(station_context_)events_<<"MT7925 station context ready (unassociated)"<<std::endl;
       std::lock_guard lock(policy_);std::copy(p.begin(),p.end(),source_.begin());identity_=true;
       // Publish local identity only after the firmware command is acknowledged.
       // This does not prove that a peer observed an automatic receiver ACK.

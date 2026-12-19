@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified 2026-12-19: exercise the optional station context and its acknowledgement.
 #include <cstdio>
 #include <deque>
 #include <sstream>
@@ -18,15 +19,18 @@ struct Fake {
   uint32_t channel=6;int pending=0,full=0,tx_count=0,polls=0;bool fault=false,wrong_channel=false,forever=false,needs_poll=false,echo=false,bad_air=false;
   std::deque<Bytes> receive;
   Bytes own;int address_pending=0,address_calls=0;bool reject_address=false;
+  bool station_context=false;Bytes last_address;
   std::vector<uint32_t> tx_channels;
   Reply call(uint32_t op,std::span<const uint8_t> input={}) {
     auto p=wire_reply();
     if(op==Address) {
       ++address_calls;
+      last_address.assign(input.begin(),input.end());
+      if(input.size()!=12 || le32(input,0)!=(station_context?2u:1u) || input[10]!=uint8_t(station_context) || input[11])
+        throw std::runtime_error("bad ADDRESS request");
       if(address_pending-->0)put32(p,8,uint32_t(-3));
       else if(reject_address)put32(p,8,uint32_t(-1));
       else {
-        if(input.size()!=12 || le32(input,0)!=1 || input[10] || input[11])throw std::runtime_error("bad ADDRESS request");
         own.assign(input.begin()+4,input.begin()+10);
       }
     }
@@ -82,8 +86,35 @@ void codec_tests(){
   c.power=127;rejects([&]{start_request(bundle,c);},"finite power cap");c.power=10;
   c.country={'c','n'};rejects([&]{start_request(bundle,c);},"country canonical form");
   check(address_request(address)==Bytes({1,0,0,0,2,3,4,5,6,7,0,0}),"ADDRESS exact ABI bytes");
+  check(address_request(address,true)==Bytes({2,0,0,0,2,3,4,5,6,7,1,0}),"station ADDRESS exact v2 ABI bytes");
+  rejects([&]{address_request(Bytes(6),true);},"station rejects zero AWDL identity");
   rejects([&]{address_request(Bytes(6));},"zero identity denied");
   rejects([&]{address_request(Bytes({1,2,3,4,5,6}));},"multicast identity denied");
+}
+void station_tests(){
+  const Bytes mac(address.begin(),address.end());
+  const Bytes v2={2,0,0,0,2,3,4,5,6,7,1,0};
+  Fake device;std::ostringstream events;
+  const auto running=[]{return false;};
+  const std::chrono::milliseconds budget{200};
+  rejects([&]{Bridge invalid(device,6,running,budget,false,nullptr,true,events);},"station requires a fixed channel");
+  Bridge legacy(device,6,running,budget,true,nullptr,false,events);
+  command(legacy,RADIO_LINK_SET_ADDRESS,mac);
+  check(device.last_address==address_request(mac) && events.str().empty(),"fixed channel alone retains v1 without station marker");
+
+  Fake station;station.station_context=true;
+  Bridge bridge(station,6,running,budget,true,nullptr,true,events);
+  station.reject_address=true;
+  rejects([&]{command(bridge,RADIO_LINK_SET_ADDRESS,mac);},"failed station setup surfaces the driver error");
+  check(station.address_calls==1 && station.last_address==v2 && events.str().empty(),"failed v2 has no fallback or ready marker");
+  rejects([&]{command(bridge,RADIO_LINK_TX,packet());},"failed station setup blocks TX");
+  station.reject_address=false;station.address_pending=2;
+  command(bridge,RADIO_LINK_SET_ADDRESS,mac);
+  check(station.address_calls==4 && station.last_address==v2 && station.own==mac,"pending requests retry the same v2 identity");
+  check(events.str()=="MT7925 station context ready (unassociated)\n","only success logs one station marker without an address");
+  command(bridge,RADIO_LINK_TX,packet());
+  check(station.tx_count==1,"acknowledged station leaves monitor TX usable");
+  rejects([&]{command(bridge,RADIO_LINK_SET_CHANNEL,{44});},"station refuses to change channel");
 }
 void bridge_tests(){
   Fake fixed_device;Bridge fixed(fixed_device,6,[]{return false;},std::chrono::milliseconds(200),true);
@@ -444,6 +475,7 @@ int main(){
   std::setvbuf(stdout,nullptr,_IONBF,0);
   try {
     std::puts("codec");codec_tests();std::puts("bridge");bridge_tests();
+    std::puts("station context");station_tests();
     std::puts("hash");hash_tests();std::puts("pipe");pipe_tests();std::puts("stop");stop_tests();
     std::puts("capture");capture_tests();
     std::puts("receive backlog");receive_backlog_tests();

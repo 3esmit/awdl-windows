@@ -35,6 +35,7 @@ typedef struct mt_radio_session {
     mt_tx_init_result tx;
     mt_fw_result firmware;
     uint32_t attempted, ready, stopped, stage, fcs;
+    uint32_t station_context; /* Secondary DEV/BSS acknowledged, still unassociated. */
     int32_t error, stop_error;
     mt_radio_rx_snapshot rx_snapshot[2];
     mt_txpower_result txpower;
@@ -69,6 +70,10 @@ MT_API int mt_radio_channel(mt_radio_session *,uint32_t,uint32_t,uint32_t);
  * NIC capability MAC remains unchanged. Partial/failed update stops session.
  */
 MT_API int mt_radio_set_address(mt_radio_session *,const uint8_t mac[6]);
+/* Reserve the permanent NIC address for an unassociated station on the same
+ * channel. Only the AWDL address is caller-selected. There is no live switch
+ * back to monitor-only operation before chip stop/reset. */
+MT_API int mt_radio_set_address_with_station(mt_radio_session *,const uint8_t mac[6]);
 /* Full-sized buffers required before consuming any frame. Invalid on-air
  * packets may return INVALID without poisoning a healthy DMA transport.
  */

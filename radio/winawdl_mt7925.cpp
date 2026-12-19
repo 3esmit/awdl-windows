@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+// Modified 2026-12-19: opt in to an unassociated station on a fixed channel.
 #include <iostream>
 #include <memory>
 #include "mt7925_device.h"
@@ -21,6 +22,7 @@ int wmain(int argc,wchar_t** argv) {
     std::cout<<"MT7925 native radio-link v3 backend (experimental)\n"
       "--run --firmware DIR --country XX --channel N --power-half-dbm N\n"
       "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel (bounded trial). Legacy OFDM, 20 MHz.\n"
+      "--station-context requires --fixed-channel, --seconds and a v2 driver. Adds an unassociated station beside the monitor.\n"
       "--stop-file PATH permits the trial supervisor to request a graceful STOP.\n"
       "--capture PATH records filtered frame headers (32 MiB maximum); TX is local acceptance only.\n"
       "--run starts firmware/monitor and allows client RF transmission. Never installs or elevates.\n"
@@ -30,11 +32,15 @@ int wmain(int argc,wchar_t** argv) {
   try {
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};
     std::filesystem::path folder,stop_file,capture_file;bool run=false,country=false,channel=false,power=false,env=false;
-    int seconds=0;bool fixed_channel=false;
+    int seconds=0;bool fixed_channel=false,station_context=false;
     for(int i=1;i<argc;++i) {
       const std::wstring key=argv[i];
       if(key==L"--run" && !run){run=true;continue;}
       if(key==L"--fixed-channel" && !fixed_channel){fixed_channel=true;continue;}
+      if(key==L"--station-context") {
+        if(station_context)throw std::runtime_error("duplicate --station-context");
+        station_context=true;continue;
+      }
       if(i+1>=argc)throw std::runtime_error("missing argument value");
       const std::wstring value=argv[++i];
       if(key==L"--firmware" && folder.empty())folder=value;
@@ -51,6 +57,8 @@ int wmain(int argc,wchar_t** argv) {
       }
       else throw std::runtime_error("unknown or duplicate option");
     }
+    if(station_context && !fixed_channel)throw std::runtime_error("--station-context requires --fixed-channel");
+    if(station_context && !seconds)throw std::runtime_error("--station-context requires --seconds");
     if(!run || folder.empty() || !country || !channel || !power)throw std::runtime_error("explicit --run and required configuration missing");
     if(!stop_file.empty() && (!stop_file.is_absolute() || !seconds || mt7925::stop_file_present(stop_file)))
       throw std::runtime_error("stop file requires an absent absolute path and a bounded runtime");
@@ -72,7 +80,7 @@ int wmain(int argc,wchar_t** argv) {
     if(!pipe.valid())throw std::runtime_error("radio pipe unavailable (another backend may be running)");
     if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
     mt7925::Device driver;
-    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get());
+    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),station_context);
     std::exception_ptr failure;
     try {
       session.start(request);

@@ -1,4 +1,5 @@
 """Offline MSVC build/test. Never opens a device, installs, elevates or starts RF."""
+# Modified 2026-12-19: check station arguments and track the v2-aware address mutation.
 import argparse
 import hashlib
 import json
@@ -43,6 +44,13 @@ def main():
                 target=out/(Path(filename).stem+'.exe')
                 run([compiler,'/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/utf-8','/I'+str(source),'/Fe:'+str(target),'/Fo:'+str(Path(temp)/(target.stem+'.obj')),source/filename,'/link','setupapi.lib','bcrypt.lib'],temp)
                 run([target,'--help'] if filename=='winawdl_mt7925.cpp' else [target],temp)
+            # Omit --run and all hardware inputs even when testing argument rejection.
+            for flags, missing in [([], '--fixed-channel'), (['--fixed-channel'], '--seconds')]:
+                cmd = [str(out/'winawdl_mt7925.exe'), '--station-context', *flags]
+                trial = subprocess.run(cmd, cwd=temp, env=env, capture_output=True, text=True, timeout=5)
+                if trial.returncode != 1 or '--station-context requires '+missing not in trial.stderr:
+                    raise RuntimeError('missing required station argument accepted: '+missing)
+            report['station_argument_checks'] = 2
             if args.mutations:
                 mutations = [
                     ('source-identity','mt7925_bridge.h','if(!identity_ || !std::equal(source_.begin(),source_.end(),input.begin()+26))','if(false)'),
@@ -51,7 +59,7 @@ def main():
                     ('reply-ready','mt7925_codec.h','if(r.ready && (!r.attempted','if(!r.ready && (!r.attempted'),
                     ('firmware-hash','mt7925_device.h','if(actual!=expected)','if(actual!=expected && false)'),
                     ('link-reserved','mt7925_bridge.h','if(h.reserved || h.length>RADIO_LINK_MAX_PAYLOAD ||','if(h.length>RADIO_LINK_MAX_PAYLOAD ||'),
-                    ('firmware-address','mt7925_bridge.h','retry(Address,address_request(p),-3);',';'),
+                    ('firmware-address','mt7925_bridge.h','retry(Address,address_request(p,station_context_),-3);',';'),
                     ('fixed-trial-channel','mt7925_bridge.h','if(fixed_channel_ && ch!=primary_)','if(fixed_channel_ && false)'),
                 ]
                 outcomes=[]

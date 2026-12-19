@@ -4,8 +4,10 @@ $errorsFound = $null
 $tree = [Management.Automation.Language.Parser]::ParseFile(
     "$PSScriptRoot\..\tools\Session.ps1", [ref]$null, [ref]$errorsFound)
 if ($errorsFound) { throw ($errorsFound -join ' ') }
+$stationSwitch = $tree.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'StationContext' }
+if ($stationSwitch.StaticType -ne [switch] -or $stationSwitch.DefaultValue) { throw 'Expected an opt-in -StationContext switch' }
 foreach ($name in 'Assert-SessionInputs','Get-DedicatedCard','Get-ReadyInterface',
-        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session') {
+        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Start-TimedSession') {
     $node = $tree.Find({param($part)
         $part -is [Management.Automation.Language.FunctionDefinitionAst] -and $part.Name -eq $name
     }, $false)
@@ -77,14 +79,16 @@ function New-FakeProcess($Name) {
 }
 
 $digests = @{ 'mock.dat' = 'unused' }
+$stdoutStop = 'Radio STOP confirmed: stopped=1 quiescent=1 ready=0.'
+$stderrStop = 'Radio STOP reply: result=0 error=0 stop_error=0 stopped=1 quiescent=1 ready=0 stage=12 attempted=1 published=1 inflight=0'
 foreach ($case in 'complete','interrupted','radio-error','daemon-error','radio-timeout','daemon-timeout',
         'bad-stdout','bad-stderr','adapter-error') {
     $folder = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
     try {
         $radio = New-FakeProcess 'radio'
         $daemon = New-FakeProcess 'daemon'
-        $stdout = 'Radio STOP confirmed: stopped=1 quiescent=1 ready=0.'
-        $stderr = 'Radio STOP reply: result=0 error=0 stop_error=0 stopped=1 quiescent=1 ready=0 stage=12 attempted=1 published=1 inflight=0'
+        $stdout = $stdoutStop
+        $stderr = $stderrStop
         if ($case -eq 'bad-stdout') { $stdout = 'missing confirmation' }
         if ($case -eq 'bad-stderr') { $stderr = $stderr.Replace('inflight=0','inflight=1') }
         [IO.File]::WriteAllText("$folder\radio.log",$stdout)
@@ -112,4 +116,80 @@ foreach ($case in 'complete','interrupted','radio-error','daemon-error','radio-t
         [IO.Directory]::Delete($folder)
     }
 }
-Write-Output 'Session preflight, interface, shutdown and restart guard tests passed.'
+
+# Exercise the startup loop with simulated helpers and real redirected log fixtures.
+function Assert-BundleFiles {}
+function Assert-RadioAvailable {}
+function Get-DedicatedCard { $device }
+function Get-ReadyInterface { if ($case -ne 'no-interface') { 5 } }
+function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $RedirectStandardError,
+        $WorkingDirectory, $WindowStyle, [switch]$PassThru) {
+    if ($FilePath -eq "$WorkingDirectory\winawdl_mt7925.exe") {
+        $run.Folder = $WorkingDirectory
+        $run.Args = $ArgumentList
+        $run.Radio = New-FakeProcess 'radio'
+        [IO.File]::WriteAllLines($RedirectStandardOutput, @('Local radio initialized', $stdoutStop))
+        [IO.File]::WriteAllText($RedirectStandardError, "$stderrStop" + [Environment]::NewLine)
+        return $run.Radio
+    }
+    if ($FilePath -ne "$WorkingDirectory\awdld.exe") { throw 'Unexpected executable' }
+    $run.Daemon = New-FakeProcess 'daemon'
+    $line = switch ($case) {
+        'station' { $marker }
+        'no-interface' { $marker }
+        'prefix' { "error: $marker" }
+        'suffix' { "$marker failed" }
+        'case' { $marker.ToLowerInvariant() }
+        'stdout' { [IO.File]::AppendAllText("$WorkingDirectory\radio.log", $marker) }
+    }
+    if ($line) { [IO.File]::AppendAllText("$WorkingDirectory\radio.err", $line) }
+    return $run.Daemon
+}
+function Start-Sleep {
+    $run.Polls++
+    if ($run.Polls -eq 2 -and $case -eq 'delayed') { [IO.File]::AppendAllText("$($run.Folder)\radio.err", $marker) }
+    if ($run.Polls -ge 3) { Request-SessionStop $run.Folder }
+}
+
+$marker = 'MT7925 station context ready (unassociated)'
+$RestartAfterCleanStop = $false
+$Seconds = 60
+foreach ($case in 'default','station','delayed','missing','prefix','suffix','case','stdout','no-interface') {
+    $StationContext = $case -ne 'default'
+    $expected = $case -in 'default','station','delayed'
+    $run = @{ Polls=0; Ready=$null; Station=$false }
+    $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
+    try {
+        [IO.File]::WriteAllText("$root\mock.dat",'x')
+        try {
+            Start-TimedSession $root $device | ForEach-Object {
+                if ($_ -like 'Ready on awdl0,*') { $run.Ready = $run.Polls }
+                if ($_ -eq 'Firmware accepted the second station. It is not connected to a router.') { $run.Station = $true }
+            }
+            if (!$expected) { throw "Unexpected successful session in $case" }
+        } catch {
+            if ($expected -or $_.Exception.Message -ne 'Session ended before awdl0 was ready.') { throw }
+        }
+        if ($run.Args -cnotcontains '--fixed-channel' -or ($run.Args -ccontains '--station-context') -ne $StationContext) {
+            throw "Wrong radio arguments in $case"
+        }
+        if (($null -ne $run.Ready) -ne $expected -or ($case -eq 'delayed' -and $run.Ready -lt 2)) {
+            throw "Incorrect link readiness in $case"
+        }
+        if ($run.Station -ne ($StationContext -and $expected)) { throw "Incorrect station status in $case" }
+        if (!$run.Radio.Waited -or !$run.Daemon.Waited -or [IO.File]::Exists("$($run.Folder)\stopped.ok") -ne $expected) {
+            throw "Unexpected shutdown in $case"
+        }
+    } finally {
+        foreach ($folder in [IO.Directory]::GetDirectories($root)) {
+            foreach ($file in 'stop','radio.log','radio.err','mock.dat','stopped.tmp','stopped.ok') {
+                [IO.File]::Delete((Join-Path $folder $file))
+            }
+            [IO.Directory]::Delete($folder)
+        }
+        [IO.File]::Delete("$root\current")
+        [IO.File]::Delete("$root\mock.dat")
+        [IO.Directory]::Delete($root)
+    }
+}
+Write-Output 'Session preflight, station context, interface, shutdown and restart guard tests passed.'

@@ -4,6 +4,9 @@ An experimental Apple Wireless Direct Link (AWDL) interface for Windows 11 x64. 
 
 The radio helper talks to a dedicated MediaTek MT7925. The OWL daemon exposes an IPv6 interface called `awdl0` through Wintun. An application binds sockets to that interface and implements its own discovery, consent and transfer protocol. RustyFiles handles those parts for AirDrop.
 
+> [!NOTE]
+> **Experimental branch.** The [optional second station context](docs/hardware.md#station-context-experiment) tests one prerequisite for sharing the card. It cannot join a router. The phone tests below used the original dedicated driver. See [the tested baseline](https://github.com/3esmit/awdl-windows/tree/78f4fe1ba2ac6b8f87b5b7f71ae2ce7230865435) for that setup.
+
 > [!WARNING]
 > **We do not have production driver-signing keys.** The build produces an unsigned experimental kernel driver. We provide no production-signed package, signing credentials or test certificates. The phone tests used a locally test-signed build in a Windows driver development environment. Start with the offline checks. Read the [driver and recovery guide](docs/driver.md) before making any hardware changes.
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
+// Modified 2026-12-19: encode the optional v2 station context request.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -69,10 +70,13 @@ inline Bytes start_request(std::span<const uint8_t> bundle,const Config& c) {
 inline Bytes channel_request(uint32_t primary,uint32_t center,uint32_t width) {
   Bytes p(16);put32(p,0,1);put32(p,4,primary);put32(p,8,center);put32(p,12,width);return p;
 }
-inline Bytes address_request(std::span<const uint8_t> mac) {
+inline Bytes address_request(std::span<const uint8_t> mac,bool station_context=false) {
   if(mac.size()!=6 || (mac[0]&1) || std::all_of(mac.begin(),mac.end(),[](auto b){return b==0;}))
     throw std::runtime_error("invalid source address");
-  Bytes p(12);put32(p,0,1);std::copy(mac.begin(),mac.end(),p.begin()+4);return p;
+  Bytes p(12);put32(p,0,station_context?2u:1u);
+  std::copy(mac.begin(),mac.end(),p.begin()+4);
+  p[10]=uint8_t(station_context);
+  return p;
 }
 // Legacy injection fields actually emitted by pinned OWL, plus fixed-size
 // radiotap fields0..18. Unknown/extended/MCS namespaces fail instead of being
