@@ -171,3 +171,38 @@ NTSTATUS MtWdiValidateReset(uint32_t peer_version,const uint8_t *tlvs,uint32_t b
     CleanupParsedWdiTaskDot11ResetToIhv(&reset);
     return result;
 }
+
+NTSTATUS MtWdiDisconnectPeer(MT_WDI_DISCONNECT *peer,uint32_t peer_version,
+    const uint8_t *tlvs,uint32_t bytes)
+{
+    TLV_CONTEXT context={0,peer_version};
+    WDI_TASK_DISCONNECT_PARAMETERS parsed={0};
+    const WDI_MAC_ADDRESS zero={0};
+    NDIS_STATUS status;
+    NTSTATUS result=STATUS_INVALID_PARAMETER;
+    if (!tlvs || !bytes || bytes>4096) return result;
+    status=ParseWdiTaskDisconnectToIhv(bytes,tlvs,&context,&parsed);
+    if (status!=NDIS_STATUS_SUCCESS)
+        return status==NDIS_STATUS_RESOURCES ? STATUS_INSUFFICIENT_RESOURCES : result;
+    if (!(parsed.DisconnectParameters.MacAddress.Address[0]&1u) &&
+        RtlCompareMemory(&zero,&parsed.DisconnectParameters.MacAddress,sizeof(zero))!=sizeof(zero)) {
+        peer->bssid=parsed.DisconnectParameters.MacAddress;
+        peer->reason=parsed.DisconnectParameters.Disassociation80211Reason;
+        if (!peer->reason) peer->reason=8; /* Station leaving the BSS. */
+        result=STATUS_SUCCESS;
+    }
+    CleanupParsedWdiTaskDisconnectToIhv(&parsed);
+    return result;
+}
+
+NTSTATUS MtWdiDisassociation(const WDI_MAC_ADDRESS *peer,uint32_t peer_version,uint8_t **output,ULONG *bytes)
+{
+    TLV_CONTEXT context={0,peer_version};
+    WDI_INDICATION_DISASSOCIATION_PARAMETERS indication={0};
+    NDIS_STATUS status;
+    indication.DisconnectIndicationParameters.MacAddress=*peer;
+    indication.DisconnectIndicationParameters.DisassociationWABIReason=WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST;
+    status=GenerateWdiIndicationDisassociationFromIhv(&indication,sizeof(WDI_MESSAGE_HEADER),&context,bytes,output);
+    if (status==NDIS_STATUS_SUCCESS) return STATUS_SUCCESS;
+    return status==NDIS_STATUS_RESOURCES ? STATUS_INSUFFICIENT_RESOURCES : STATUS_DATA_ERROR;
+}

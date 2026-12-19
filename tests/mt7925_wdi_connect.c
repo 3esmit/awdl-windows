@@ -148,6 +148,36 @@ static void reset_requests(void)
     FreeGenerated(bytes);
 }
 
+static void disconnect_requests(void)
+{
+    const WDI_MAC_ADDRESS bssid={{2,0,0,0,0,9}};
+    WDI_TASK_DISCONNECT_PARAMETERS request={0};
+    MT_WDI_DISCONNECT peer={0};
+    WDI_INDICATION_DISASSOCIATION_PARAMETERS notice={0};
+    UINT8 *bytes=NULL;
+    ULONG length=0;
+    request.DisconnectParameters.MacAddress=bssid;
+    request.DisconnectParameters.Disassociation80211Reason=36;
+    assert(GenerateWdiTaskDisconnectToIhv(&request,0,&codec,&length,&bytes)==NDIS_STATUS_SUCCESS);
+    assert(MtWdiDisconnectPeer(&peer,codec.PeerVersion,bytes,length)==STATUS_SUCCESS);
+    assert(peer.reason==36);
+    assert(RtlCompareMemory(peer.bssid.Address,bssid.Address,6)==6);
+    assert(MtWdiDisconnectPeer(&peer,codec.PeerVersion,bytes,length-1)==STATUS_INVALID_PARAMETER);
+    FreeGenerated(bytes);
+    request.DisconnectParameters.MacAddress.Address[0]=255;
+    assert(GenerateWdiTaskDisconnectToIhv(&request,0,&codec,&length,&bytes)==NDIS_STATUS_SUCCESS);
+    assert(MtWdiDisconnectPeer(&peer,codec.PeerVersion,bytes,length)==STATUS_INVALID_PARAMETER);
+    FreeGenerated(bytes);
+    assert(MtWdiDisassociation(&bssid,codec.PeerVersion,&bytes,&length)==STATUS_SUCCESS);
+    assert(length>sizeof(WDI_MESSAGE_HEADER));
+    assert(ParseWdiIndicationDisassociationFromIhv(length-sizeof(WDI_MESSAGE_HEADER),
+        bytes+sizeof(WDI_MESSAGE_HEADER),&codec,&notice)==NDIS_STATUS_SUCCESS);
+    assert(RtlCompareMemory(notice.DisconnectIndicationParameters.MacAddress.Address,bssid.Address,6)==6);
+    assert(notice.DisconnectIndicationParameters.DisassociationWABIReason==WDI_ASSOC_STATUS_DISASSOCIATED_BY_HOST);
+    CleanupParsedWdiIndicationDisassociationFromIhv(&notice);
+    MtWdiFreeResult(bytes);
+}
+
 static void expect_key_add(WDI_SET_ADD_CIPHER_KEYS_PARAMETERS *request,const UINT8 bssid[6],
     NTSTATUS expected,UINT32 count)
 {
@@ -292,8 +322,9 @@ int main(void)
     association_notice(WDI_ASSOC_STATUS_SUCCESS);
     association_notice(WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER);
     reset_requests();
+    disconnect_requests();
     cipher_keys();
     packet_rings();
-    puts("WiFiCx Connect, association, reset, cipher-key and packet ring tests passed.");
+    puts("WiFiCx Connect, association, reset, disconnect, cipher-key and packet ring tests passed.");
     return 0;
 }

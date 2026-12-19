@@ -189,7 +189,7 @@ VOID MtCxTaskCommand(WDFDEVICE device, WIFIREQUEST request)
             MtCxComplete(request,STATUS_NOT_SUPPORTED,FALSE);
             return;
         }
-    } else if (id!=WDI_TASK_CONNECT && id!=WDI_TASK_DOT11_RESET &&
+    } else if (id!=WDI_TASK_CONNECT && id!=WDI_TASK_DISCONNECT && id!=WDI_TASK_DOT11_RESET &&
                id!=WDI_SET_ADD_CIPHER_KEYS && id!=WDI_SET_DELETE_CIPHER_KEYS) {
         MtCxComplete(request,STATUS_NOT_SUPPORTED,FALSE);
         return;
@@ -290,7 +290,7 @@ static NTSTATUS MtCxChangeKeys(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ct
     return status;
 }
 
-static NTSTATUS MtCxCancelJoin(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx)
+static NTSTATUS MtCxCancelJoin(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,UINT16 reason)
 {
     const ULONGLONG deadline=KeQueryInterruptTime()+500u*10000u;
     LARGE_INTEGER delay;
@@ -304,7 +304,8 @@ static NTSTATUS MtCxCancelJoin(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ct
             return STATUS_DEVICE_NOT_READY;
         }
         ctx->writes_enabled=TRUE;
-        error=mt_radio_station_cancel(&ctx->radio.session);
+        error=reason ? mt_radio_station_disconnect(&ctx->radio.session,reason) :
+                       mt_radio_station_cancel(&ctx->radio.session);
         if (error==MT_PENDING) {
             if (KeQueryInterruptTime()>=deadline) {
                 /* DMA might still own the station request. Keep the usual
@@ -458,12 +459,58 @@ static NTSTATUS MtCxConnect(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,W
             MtCxPacketsAssociated(device);
             return STATUS_SUCCESS;
         }
-        rollback=begun ? MtCxCancelJoin(device,tasks,ctx) : STATUS_SUCCESS;
+        rollback=begun ? MtCxCancelJoin(device,tasks,ctx,0) : STATUS_SUCCESS;
         if (!NT_SUCCESS(rollback)) return rollback;
         if (!NT_SUCCESS(indicated)) return indicated;
         if (status==STATUS_CANCELLED || status==STATUS_DEVICE_NOT_READY || status==STATUS_DEVICE_HARDWARE_ERROR)
             return status;
     }
+    return status;
+}
+
+static NTSTATUS MtCxDisconnect(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,WIFIREQUEST request,BOOLEAN *started)
+{
+    UINT in_size,out_size;
+    const WDI_MESSAGE_HEADER *header=WifiRequestGetInOutBuffer(request,&in_size,&out_size);
+    const uint32_t version=WifiDeviceGetOsWdiVersion(device);
+    MT_WDI_DISCONNECT peer={0};
+    const mt_radio_session *radio=&ctx->radio.session;
+    BOOLEAN leaving=FALSE;
+    WDFMEMORY view=NULL;
+    uint8_t *output=NULL;
+    ULONG bytes=0;
+    NTSTATUS status=STATUS_INVALID_PARAMETER;
+    if (header && in_size>=sizeof(*header))
+        status=MtWdiDisconnectPeer(&peer,version,(const uint8_t *)(header+1),in_size-sizeof(*header));
+    if (NT_SUCCESS(status)) {
+        WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+        if (!MtCxCanAccess(ctx)) status=STATUS_DEVICE_NOT_READY;
+        else if (radio->join.phase!=MT_STATION_IDLE) {
+            if (RtlCompareMemory(radio->join.bssid,peer.bssid.Address,6)!=6) status=STATUS_NOT_FOUND;
+            else leaving=radio->station_bound!=0;
+        }
+        WdfWaitLockRelease(ctx->lifecycle_lock);
+    }
+    if (NT_SUCCESS(status) && leaving) {
+        status=MtWdiDisassociation(&peer.bssid,version,&output,&bytes);
+        if (NT_SUCCESS(status)) {
+            WDI_MESSAGE_HEADER *notice=(WDI_MESSAGE_HEADER *)output;
+            *notice=tasks->task;
+            notice->Status=STATUS_SUCCESS;
+            notice->TransactionId=WDI_TRANSACTION_ID_UNSOLICIT;
+            status=WdfMemoryCreatePreallocated(WDF_NO_OBJECT_ATTRIBUTES,output,bytes,&view);
+        }
+    }
+    if (MtCxTaskCancelled(tasks)) status=STATUS_CANCELLED;
+    *started=NT_SUCCESS(status);
+    MtCxComplete(request,status,FALSE);
+    if (*started) {
+        status=MtCxCancelJoin(device,tasks,ctx,peer.reason);
+        if (NT_SUCCESS(status) && view)
+            WifiDeviceReceiveIndication(device,WDI_INDICATION_DISASSOCIATION,view);
+    }
+    if (view) WdfObjectDelete(view);
+    if (output) MtWdiFreeResult(output);
     return status;
 }
 
@@ -490,7 +537,7 @@ static NTSTATUS MtCxPortControl(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *c
     MtCxComplete(request,status,FALSE);
     /* SET_RADIO_STATE ON acknowledges an already running radio. OFF needs
      * a restartable firmware generation and is rejected during admission. */
-    return *started && reset ? MtCxCancelJoin(device,tasks,ctx) : status;
+    return *started && reset ? MtCxCancelJoin(device,tasks,ctx,0) : status;
 }
 
 static VOID MtCxFinishTask(WDFDEVICE device,MT_CX_TASKS *tasks,UINT16 indication,
@@ -558,6 +605,11 @@ static VOID MtCxWork(WDFWORKITEM work)
     if (scan->operation==WDI_TASK_CONNECT) {
         status=MtCxConnect(device,scan,ctx,request,&started);
         MtCxFinishTask(device,scan,WDI_INDICATION_CONNECT_COMPLETE,status,started);
+        return;
+    }
+    if (scan->operation==WDI_TASK_DISCONNECT) {
+        status=MtCxDisconnect(device,scan,ctx,request,&started);
+        MtCxFinishTask(device,scan,WDI_INDICATION_DISCONNECT_COMPLETE,status,started);
         return;
     }
     if (scan->operation==WDI_SET_ADD_CIPHER_KEYS || scan->operation==WDI_SET_DELETE_CIPHER_KEYS) {

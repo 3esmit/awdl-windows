@@ -474,6 +474,29 @@ static int submit_station_data(mt_radio_session *s,uint8_t *frame,uint32_t bytes
     return MT_OK;
 }
 
+int mt_radio_station_disconnect(mt_radio_session *s,uint16_t reason) {
+    uint8_t frame[26]={0xa0};
+    int error=live(s);
+    if (error) return error;
+    if (s->station_bound && s->join.phase==MT_STATION_ASSOCIATED) {
+        if (mt_channel_permits_station(&s->channel)) {
+            for (unsigned i=0;i<6;++i) {
+                frame[4+i]=frame[16+i]=s->join.bssid[i];
+                frame[10+i]=s->join.local[i];
+            }
+            frame[22]=(uint8_t)(s->station_sequence<<4);
+            frame[23]=(uint8_t)(s->station_sequence>>4);
+            frame[24]=(uint8_t)reason;
+            frame[25]=(uint8_t)(reason>>8);
+            error=submit_station_data(s,frame,sizeof(frame),0,0);
+            if (error && error!=MT_FULL) return error;
+            /* A full shared queue still permits a local disconnect. There
+             * is no departure DMA to wait for when submission returns FULL. */
+        }
+    }
+    return mt_radio_station_cancel(s);
+}
+
 int mt_radio_station_send_data(mt_radio_session *s,const uint8_t *packet,uint32_t size) {
     uint8_t frame[MT_STATION_MPDU_BYTES];
     int error=live(s);

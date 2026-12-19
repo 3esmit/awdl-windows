@@ -29,8 +29,10 @@ static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
     if (station) {
         const uint32_t frame_type=fc&~0x4000u;
         if ((protect && frame_type!=0x0108u) ||
-            (frame_type!=0xb0u && frame_type!=0 && frame_type!=0x0108u) || (frame[4]&1u) || (frame[10]&1u) ||
+            (frame_type!=0xb0u && frame_type!=0xa0u && frame_type!=0 && frame_type!=0x0108u) ||
+            (frame[4]&1u) || (frame[10]&1u) ||
             (fc==0xb0u && (size!=30 || get16(frame+24) || get16(frame+26)!=1 || get16(frame+28))) ||
+            (frame_type==0xa0u && (fc!=0xa0u || size!=26 || !get16(frame+24))) ||
             (fc==0 && (size<32 || get16(frame+24)!=0x11u)) ||
             (frame_type==0x0108u && !(data ? mt_station_data_payload(frame+24,size-24) :
                 mt_station_eapol_payload(frame+24,size-24)))) return MT_INVALID;

@@ -124,6 +124,9 @@ MT_API int mt_radio_station_begin(mt_radio_session *,const uint8_t bssid[6],cons
 MT_API int mt_radio_station_step(mt_radio_session *);
 MT_API int mt_radio_station_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
 MT_API int mt_radio_station_cancel(mt_radio_session *);
+/* A local Wi-Fi disconnect only. The frame uses the current station and AP
+ * from the live association, and is never exposed through the radio bridge. */
+int mt_radio_station_disconnect(mt_radio_session *,uint16_t reason);
 /* A validated, whole Windows request for the associated BSS. A changed key
  * invalidates the previous controlled-port authorization. */
 MT_API int mt_radio_station_change_keys(mt_radio_session *,const mt_station_key_change *,uint32_t count,int install);

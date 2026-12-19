@@ -878,6 +878,41 @@ static void observe_station_data(void *context,const uint8_t *frame,uint32_t byt
     ++seen->frames;
 }
 
+static void station_disconnect(void) {
+    const mt_station_key_change keys[2]={{0,{1},MT_STATION_PAIRWISE,0},{10,{2},MT_STATION_GROUP,2}};
+    mt_radio_session *s=&radio.session;
+    uint8_t monitor_frame[25]={0xd0};
+    const uint8_t cleared[sizeof(s->station_keys)]={0};
+    data_observation seen={0};
+    uint32_t token;
+    key_associated_fixture();
+    mt_radio_station_set_data_receiver(s,observe_station_data,observe_station_port,&seen);
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK);
+    CHECK(mt_radio_station_set_authorized(s,s->station_generation,1)==MT_OK);
+    CHECK(mt_radio_station_disconnect(s,8)==MT_PENDING);
+    CHECK(!seen.generation && !s->station_authorized && s->join.phase==MT_STATION_CLOSING);
+    CHECK(s->station_bound && join_sent==1 && !leave_commands);
+    const uint8_t *departure=join_tx_pool+MT_TXWI_BYTES;
+    CHECK(departure[0]==0xa0 && departure[24]==8 && departure[25]==0);
+    CHECK(!memcmp(departure+4,ap,6) && !memcmp(departure+10,nic,6) && !memcmp(departure+16,ap,6));
+    CHECK(mt_radio_transmit(s,departure,26,18,0,&token)==MT_INVALID);
+    CHECK(mt_radio_station_disconnect(s,8)==MT_PENDING && join_sent==1);
+    (void)mt_radio_service(s,16,&token);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_disconnect(s,8)==MT_OK);
+    CHECK(s->join.phase==MT_STATION_IDLE && !s->station_bound && leave_commands==2 && key_commands==4);
+    CHECK(!memcmp(s->station_keys,cleared,sizeof(cleared)) && !s->station_cipher_configured);
+    CHECK(s->channel.monitor && s->ready && runtime.active && tx.active);
+    CHECK(mt_radio_station_disconnect(s,8)==MT_OK && join_sent==1 && leave_commands==2);
+    CHECK(mt_radio_transmit(s,monitor_frame,sizeof(monitor_frame),18,0,&token)==MT_OK);
+
+    key_associated_fixture();
+    for (unsigned i=0;i<tx.tokens;++i)
+        CHECK(mt_radio_transmit(s,monitor_frame,sizeof(monitor_frame),18,0,&token)==MT_OK);
+    CHECK(mt_radio_station_disconnect(s,8)==MT_OK && !s->station_bound);
+    CHECK(s->channel.monitor && s->ready && tx.active && tx.inflight==tx.tokens);
+}
+
 static void station_data(void) {
     const mt_station_key_change keys[2]={{0,{1},MT_STATION_PAIRWISE,0},{10,{2},MT_STATION_GROUP,2}};
     mt_radio_session *s=&radio.session;
@@ -1256,6 +1291,7 @@ int main(void) {
     station_keys();
     key_dma_reclaim();
     protected_eapol();
+    station_disconnect();
     station_data();
     managed_awdl_abi();
     managed_power_rearm();
