@@ -6,7 +6,7 @@ typedef struct mt_channel_control {
     mt_mcu_runtime *runtime;
     const mt_regdomain *domain;
     uint32_t bands, clc_config, environment;
-    uint32_t prepared, attempted, configured, monitor;
+    uint32_t prepared, attempted, configured, monitor, surveying;
     uint32_t primary, center, width;
     int32_t fault;
     uint8_t alpha2[2], reserved[2];
@@ -24,6 +24,8 @@ MT_API int mt_channel_apply(mt_channel_control *);
  * enabling the sniffer. The caller still sends the station BSS/RLM commands. */
 MT_API int mt_channel_stage_station(mt_channel_control *,uint32_t primary);
 MT_API int mt_channel_permits_station(const mt_channel_control *);
+/* Allow foreign beacons on the current band during a passive survey. */
+MT_API int mt_channel_survey(mt_channel_control *,uint32_t enabled);
 /* Enable/configure sniffer and RX filter, or switch an enabled sniffer.
  * Width 20/40/80, explicit primary and center; all occupied spectrum is checked.
  * Restricted channels may be listened to; TX eligibility is checked separately.

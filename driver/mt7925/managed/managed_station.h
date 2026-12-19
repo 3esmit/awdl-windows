@@ -4,6 +4,7 @@
 NTSTATUS MtCxConfigureDeviceInit(PWDFDEVICE_INIT init);
 NTSTATUS MtCxInitializeDevice(WDFDEVICE device);
 NTSTATUS MtCxPublishCapabilities(WDFDEVICE device, uint32_t primary, uint32_t streams);
+VOID MtCxQuiesceScan(WDFDEVICE device);
 
 /* Generated from the existing pinned firmware images for the offline build. */
 extern const uint8_t MtCxFirmware[];

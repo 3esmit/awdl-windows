@@ -12,6 +12,8 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
         d->session.ready=0;
         d->session.station_context=0;
         d->session.awdl_pending_address=0;
+        d->session.survey_observer=0;d->session.survey_context=0;
+        d->session.survey_skip=0;d->session.channel.surveying=0;
         d->session.channel.monitor=0;d->session.channel.configured=0;
         mt_runtime_disarm(d->runtime);
         return MT_OK; /* Does not claim stop/DMA quiescence. */

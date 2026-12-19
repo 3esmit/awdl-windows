@@ -23,6 +23,7 @@ typedef struct mt_radio_rx_snapshot {
     int32_t first_error;
     uint32_t values[3];
 } mt_radio_rx_snapshot;
+typedef void (*mt_radio_survey_observer)(void *,const uint8_t *,uint32_t);
 typedef struct mt_radio_session {
     mt_mcu_runtime *runtime;
     mt_chip *chip;
@@ -40,6 +41,9 @@ typedef struct mt_radio_session {
     int32_t error, stop_error;
     mt_radio_rx_snapshot rx_snapshot[2];
     mt_txpower_result txpower;
+    mt_radio_survey_observer survey_observer;
+    void *survey_context;
+    uint32_t survey_skip;
 } mt_radio_session;
 /* Caller-owned zeroed, stable, nonpaged session. Serialized at passive level
  * with ALL runtime/chip/MCU access. Chip is the platform's lifecycle object,
@@ -90,6 +94,11 @@ MT_API int mt_radio_set_address_with_station(mt_radio_session *,const uint8_t ma
  */
 MT_API int mt_radio_receive_record(mt_radio_session *,uint8_t *,uint32_t,
     uint8_t *,uint32_t,uint32_t *);
+/* While surveying, the usual monitor receive path feeds the observer too.
+ * The station polls the same ring only when the monitor is off. */
+MT_API int mt_radio_survey_begin(mt_radio_session *,mt_radio_survey_observer,void *);
+MT_API int mt_radio_survey_end(mt_radio_session *);
+MT_API int mt_radio_survey_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
 /* WCID fixed to initialized monitor BSS WCID19. Policy checked on every submit;
  * token acceptance is not an over-air ACK or peer receipt. */
 MT_API int mt_radio_transmit(mt_radio_session *,const uint8_t *,uint32_t,

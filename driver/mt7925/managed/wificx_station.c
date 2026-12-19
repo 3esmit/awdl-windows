@@ -4,8 +4,9 @@
 #include <netiodef.h>
 #include <wificx.h>
 #include "managed_station.h"
+#include "scan.h"
+#include "wificx_scan.h"
 
-static EVT_WIFI_DEVICE_SEND_COMMAND MtCxCommand;
 static EVT_WIFI_DEVICE_CREATE_ADAPTER MtCxCreateStation;
 static EVT_WIFI_DEVICE_CREATE_WIFIDIRECTDEVICE MtCxCreateWifiDirect;
 static EVT_NET_ADAPTER_CREATE_TXQUEUE MtCxCreateTxQueue;
@@ -25,7 +26,9 @@ NTSTATUS MtCxConfigureDeviceInit(PWDFDEVICE_INIT init)
 NTSTATUS MtCxInitializeDevice(WDFDEVICE device)
 {
     WIFI_DEVICE_CONFIG config;
-    WIFI_DEVICE_CONFIG_INIT(&config, WDI_VERSION_LATEST, MtCxCommand,
+    NTSTATUS status = MtCxScanInitialize(device);
+    if (!NT_SUCCESS(status)) return status;
+    WIFI_DEVICE_CONFIG_INIT(&config, WDI_VERSION_LATEST, MtCxScanCommand,
                             MtCxCreateStation, MtCxCreateWifiDirect);
     return WifiDeviceInitialize(device, &config);
 }
@@ -58,7 +61,7 @@ NTSTATUS MtCxPublishCapabilities(WDFDEVICE device, uint32_t primary, uint32_t st
     /* Do not advertise an authentication or cipher capability before Windows
      * can install the associated keys and authorize the actual hardware port. */
     WIFI_STATION_CAPABILITIES_INIT(&stationCapabilities);
-    stationCapabilities.ScanSSIDListSize = 1;
+    stationCapabilities.ScanSSIDListSize = MT_SCAN_MAX_SSIDS;
     stationCapabilities.DesiredSSIDListSize = 1;
     status = WifiDeviceSetStationCapabilities(device, &stationCapabilities);
     if (!NT_SUCCESS(status)) return status;
@@ -101,6 +104,7 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NET_ADAPTER_TX_CAPABILITIES tx;
     NET_ADAPTER_RX_CAPABILITIES rx;
     NETADAPTER adapter;
+    ULONG port;
     NTSTATUS status;
 
     if (WifiAdapterInitGetType(init) != WIFI_ADAPTER_EXTENSIBLE_STATION)
@@ -119,6 +123,8 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     if (!NT_SUCCESS(status)) return status;
     status = WifiAdapterInitialize(adapter);
     if (!NT_SUCCESS(status)) return status;
+    port = WifiAdapterGetPortId(adapter);
+    if (port>=WDI_PORT_ID_ADAPTER) return STATUS_INVALID_DEVICE_STATE;
 
     NET_ADAPTER_LINK_LAYER_CAPABILITIES_INIT(&speeds, 54000000, 54000000);
     NetAdapterSetLinkLayerCapabilities(adapter, &speeds);
@@ -130,7 +136,10 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&disconnected);
     NetAdapterSetLinkState(adapter, &disconnected);
-    return NetAdapterStart(adapter);
+    MtCxScanEnablePort(device, (WDI_PORT_ID)port);
+    status = NetAdapterStart(adapter);
+    if (!NT_SUCCESS(status)) MtCxQuiesceScan(device);
+    return status;
 }
 
 static NTSTATUS MtCxCreateWifiDirect(WDFDEVICE device, WIFIDIRECT_DEVICE_INIT *init)
@@ -138,14 +147,6 @@ static NTSTATUS MtCxCreateWifiDirect(WDFDEVICE device, WIFIDIRECT_DEVICE_INIT *i
     UNREFERENCED_PARAMETER(device);
     UNREFERENCED_PARAMETER(init);
     return STATUS_NOT_SUPPORTED;
-}
-
-static VOID MtCxCommand(WDFDEVICE device, WIFIREQUEST request)
-{
-    UNREFERENCED_PARAMETER(device);
-    /* Do not complete a task as accepted until there is a backend that can
-     * issue its matching completion indication and abort correctly. */
-    WifiRequestComplete(request, STATUS_NOT_SUPPORTED, 0);
 }
 
 static VOID MtCxReturnUnsent(const NET_RING_COLLECTION *rings)

@@ -43,6 +43,7 @@ int mt_radio_stop(mt_radio_session *s) {
     if (s->stopped) return s->stop_error;
     s->ready=0;s->station_context=0;s->awdl_pending_address=0;
     s->channel.monitor=0;s->channel.configured=0;
+    s->survey_observer=0;s->survey_context=0;s->survey_skip=0;s->channel.surveying=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -252,21 +253,57 @@ int mt_radio_set_address(mt_radio_session *s,const uint8_t mac[6]) {
 int mt_radio_set_address_with_station(mt_radio_session *s,const uint8_t mac[6]) {
     return set_address(s,mac,1);
 }
-int mt_radio_receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
-    uint8_t *out,uint32_t capacity,uint32_t *length) {
-    uint32_t consumed;
+int mt_radio_survey_begin(mt_radio_session *s,mt_radio_survey_observer observe,void *context) {
+    uint32_t pending;
+    int error=live(s);
+    if (error) return error;
+    if (!observe || !s->station_context || s->survey_observer) return MT_INVALID;
+    /* Never report a beacon that was already queued before this survey.
+     * The regular receiver can still hand those records to AWDL. */
+    pending=mt_rx_pending_count(&s->runtime->data_rx);
+    error=mt_channel_survey(&s->channel,1);
+    if (error) return s->channel.fault ? fail(s,error) : error;
+    s->survey_observer=observe;s->survey_context=context;s->survey_skip=pending;
+    return MT_OK;
+}
+int mt_radio_survey_end(mt_radio_session *s) {
+    int error;
+    if (!s) return MT_INVALID;
+    if (!s->survey_observer) return MT_OK;
+    s->survey_observer=0;s->survey_context=0;s->survey_skip=0;
+    error=live(s);
+    if (error) return error;
+    error=mt_channel_survey(&s->channel,0);
+    return s->channel.fault ? fail(s,error) : error;
+}
+static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
+    uint8_t *out,uint32_t capacity,uint32_t *length,int survey) {
+    uint32_t consumed,tail;
     int error;
     if (length) *length=0;
     if (!scratch || sc<MT_DATA_RX_CAPACITY || !out || !length || capacity<MT_DATA_RX_CAPACITY+22u)
         return MT_INVALID;
     error=mt_radio_service(s,16,&consumed);
     if (error && error!=MT_PENDING) return error;
-    if (!s->channel.monitor) return MT_PENDING;
+    if (survey ? (s->channel.monitor || !s->survey_observer) : !s->channel.monitor) return MT_PENDING;
+    tail=s->runtime->data_rx.tail;
     error=mt_runtime_station_receive(s->runtime,scratch,sc,s->fcs,
         s->station_context ? s->nic.nss : 0,out,capacity,length);
     if (s->runtime->mcu.fault || s->runtime->rx.fault || s->runtime->data_rx.fault)
         return fail(s,error ? error : MT_FW_PROTOCOL);
+    if (s->survey_observer && tail!=s->runtime->data_rx.tail) {
+        if (s->survey_skip) --s->survey_skip;
+        else if (!error) s->survey_observer(s->survey_context,out,*length);
+    }
     return error;
+}
+int mt_radio_survey_poll(mt_radio_session *s,uint8_t *scratch,uint32_t sc,uint8_t *out,uint32_t capacity) {
+    uint32_t length;
+    return receive_record(s,scratch,sc,out,capacity,&length,1);
+}
+int mt_radio_receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
+    uint8_t *out,uint32_t capacity,uint32_t *length) {
+    return receive_record(s,scratch,sc,out,capacity,length,0);
 }
 int mt_radio_transmit(mt_radio_session *s,const uint8_t *frame,uint32_t size,
     uint32_t rate,uint32_t no_ack,uint32_t *token) {

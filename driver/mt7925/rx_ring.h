@@ -34,6 +34,9 @@ MT_API int mt_rx_init(mt_rx_ring *, mt_desc *, uint64_t, uint32_t, uint32_t, uin
 MT_API int mt_rx_init_banked(mt_rx_ring *, mt_desc *, const mt_rx_bank *,
     uint32_t bank_count, uint32_t slots_per_bank, uint32_t count,
     uint32_t stride, uint32_t capacity);
+/* Snapshot already completed descriptors without consuming them. The receive
+ * path still validates and returns ownership for every descriptor. */
+MT_API uint32_t mt_rx_pending_count(const mt_rx_ring *);
 /* Initial hardware CPU index is head (the first unposted descriptor).
  * Receive copies from the fixed pool (pool may be NULL in banked mode)
  * before giving a different spare slot to DMA. Buffers must be disjoint. */

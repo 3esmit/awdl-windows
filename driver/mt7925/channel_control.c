@@ -105,7 +105,8 @@ int mt_channel_prepare(mt_channel_control *c,mt_mcu_runtime *r,const mt_regdomai
             !rule->bandwidth_mhz || rule->bandwidth_mhz>320) return MT_INVALID;
     }
     c->runtime=r;c->domain=d;c->bands=bands;c->clc_config=clc;c->environment=env;
-    c->attempted=0;c->configured=0;c->monitor=0;c->primary=0;c->center=0;c->width=0;c->fault=0;
+    c->attempted=0;c->configured=0;c->monitor=0;c->surveying=0;
+    c->primary=0;c->center=0;c->width=0;c->fault=0;
     c->alpha2[0]=alpha[0];c->alpha2[1]=alpha[1];c->reserved[0]=0;c->reserved[1]=0;c->prepared=1;
     return MT_OK;
 }
@@ -140,12 +141,12 @@ int mt_channel_apply(mt_channel_control *c) {
     if (!error) c->configured=1;
     return error;
 }
-static int set_monitor_filter(mt_channel_control *c,int monitor) {
-    /* The ordinary station filter excludes control frames and other BSSes.
-     * The monitor needs both, on the same hardware band. */
+static int set_filter(mt_channel_control *c,int monitor,uint32_t survey) {
+    /* The monitor accepts control and other-BSS frames. A passive survey
+     * only needs the latter while the monitor is off. */
     uint8_t filter[72]={0};
     put16(filter+4,12);put16(filter+6,68);
-    put32(filter+12,monitor ? 0x80000060u : 0x80000000u);
+    put32(filter+12,0x80000000u|(monitor ? 0x60u : survey ? 0x40u : 0));
     return command(c,8,filter,sizeof(filter));
 }
 static int permits_active_use(const mt_channel_control *c,uint32_t primary,uint32_t center,uint32_t width) {
@@ -159,12 +160,20 @@ static int permits_active_use(const mt_channel_control *c,uint32_t primary,uint3
 int mt_channel_stage_station(mt_channel_control *c,uint32_t primary) {
     int error;
     if (!permits_active_use(c,primary,primary,20) || c->monitor || c->primary) return MT_INVALID;
-    error=set_monitor_filter(c,0);
+    error=set_filter(c,0,0);
     if (!error) {c->primary=primary;c->center=primary;c->width=20;}
     return error;
 }
 int mt_channel_permits_station(const mt_channel_control *c) {
     return c && c->width==20 && permits_active_use(c,c->primary,c->center,c->width);
+}
+int mt_channel_survey(mt_channel_control *c,uint32_t enabled) {
+    int error;
+    if (enabled>1 || !mt_channel_permits_station(c)) return MT_INVALID;
+    if (c->surveying==enabled) return MT_OK;
+    error=c->monitor ? MT_OK : set_filter(c,0,enabled);
+    if (!error) c->surveying=enabled;
+    return error;
 }
 int mt_channel_monitor(mt_channel_control *c,uint32_t primary,uint32_t center,uint32_t width) {
     static const uint8_t enable[12]={0,0,0,0,0,0,8,0,1,0,0,0};
@@ -180,7 +189,7 @@ int mt_channel_monitor(mt_channel_control *c,uint32_t primary,uint32_t center,ui
     else {
         error=command(c,0x24,enable,12);
         if (!error) error=command(c,0x24,config,20);
-        if (!error) error=set_monitor_filter(c,1);
+        if (!error) error=set_filter(c,1,c->surveying);
     }
     if (!error) {c->monitor=1;c->primary=primary;c->center=center;c->width=width;}
     return error;
@@ -190,7 +199,7 @@ int mt_channel_monitor_stop(mt_channel_control *c) {
     int error;
     if (!live(c) || !c->monitor) return MT_INVALID;
     error=command(c,0x24,disable,12);
-    if (!error) error=set_monitor_filter(c,0);
+    if (!error) error=set_filter(c,0,c->surveying);
     if (!error) c->monitor=0;
     return error;
 }

@@ -359,6 +359,51 @@ static void parked_station(void) {
     CHECK(calls == 1 && !channel->configured && !channel->primary && !channel->monitor);
 }
 
+static int scan_filter(void *ctx,uint32_t cmd,const uint8_t *p,uint32_t len,int wait,uint32_t *status) {
+    uint8_t filter[72]={0};
+    filter[4]=12;filter[6]=68;filter[12]=calls==0 ? 0x40 : 0;filter[15]=0x80;
+    CHECK(ctx==&radio && cmd==(MT_MCU_UNI|8u) && wait==1 && status);
+    CHECK(calls<2 && len==sizeof filter && !memcmp(p,filter,len));
+    ++calls;
+    *status=fail_at==calls ? 1 : 0;
+    return MT_OK;
+}
+
+static void observe_no_packet(void *ctx,const uint8_t *p,uint32_t size) {
+    (void)ctx;(void)p;(void)size;
+    CHECK(0);
+}
+
+static void fixed_scan(void) {
+    reset();
+    CHECK(mt_radio_survey_begin(&radio.session,observe_no_packet,&radio)==MT_INVALID);
+    CHECK(!calls);
+    radio.session.station_context=1;
+    CHECK(mt_radio_survey_begin(&radio.session,observe_no_packet,&radio)==MT_OK);
+    CHECK(radio.session.channel.monitor && radio.session.channel.surveying && !calls);
+    CHECK(mt_radio_survey_end(&radio.session)==MT_OK);
+    CHECK(radio.session.channel.monitor && !radio.session.channel.surveying && !calls);
+
+    radio.session.channel.monitor=0;
+    runtime.firmware.send=scan_filter;
+    CHECK(mt_radio_survey_begin(&radio.session,observe_no_packet,&radio)==MT_OK);
+    CHECK(radio.session.survey_observer==observe_no_packet && radio.session.channel.surveying && calls==1);
+    CHECK(mt_radio_survey_begin(&radio.session,observe_no_packet,&radio)==MT_INVALID && calls==1);
+    CHECK(mt_radio_channel(&radio.session,44,44,20)==MT_INVALID && calls==1);
+    CHECK(mt_radio_survey_end(&radio.session)==MT_OK);
+    CHECK(!radio.session.survey_observer && !radio.session.channel.surveying && calls==2);
+    CHECK(!radio.session.channel.monitor && radio.session.channel.primary==6 && runtime.active && tx.active);
+
+    reset();
+    radio.session.station_context=1;
+    radio.session.channel.monitor=0;
+    runtime.firmware.send=scan_filter;
+    fail_at=2;
+    CHECK(mt_radio_survey_begin(&radio.session,observe_no_packet,&radio)==MT_OK);
+    CHECK(mt_radio_survey_end(&radio.session)==MT_FW_PROTOCOL);
+    CHECK(calls==2 && !radio.session.survey_observer && !runtime.active && !tx.active);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -442,6 +487,7 @@ int main(void) {
     rejected();
     awdl_switch(0, 0);
     parked_station();
+    fixed_scan();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

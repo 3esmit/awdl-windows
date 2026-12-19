@@ -362,6 +362,9 @@ NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     MT_DEVICE *ctx = MtGetDevice(device);
     NTSTATUS status = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(target);
+#ifdef MT7925_WIFICX
+    MtCxQuiesceScan(device);
+#endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     mt_runtime_disarm(&ctx->runtime);
     if (!ctx->removed && ctx->chip.published && !ctx->chip.quiescent) {
@@ -379,6 +382,9 @@ NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
 VOID MtSurpriseRemoval(WDFDEVICE device) {
     MT_DEVICE *ctx = MtGetDevice(device);
     InterlockedExchange(&ctx->removed, 1);
+#ifdef MT7925_WIFICX
+    MtCxQuiesceScan(device);
+#endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     mt_runtime_disarm(&ctx->runtime);
     (void)mt_radio_device_close(&ctx->radio, 0);

@@ -71,6 +71,17 @@ int mt_rx_init_banked(mt_rx_ring *r, mt_desc *descriptors, const mt_rx_bank *ban
     return MT_OK;
 }
 
+uint32_t mt_rx_pending_count(const mt_rx_ring *r) {
+    uint32_t slot,count=0;
+    if (!r || !r->descriptors || r->fault || r->count<3 || r->count>4096 ||
+        r->head>=r->count || r->tail>=r->count) return 0;
+    for (slot=r->tail;slot!=r->head;slot=(slot+1u)%r->count) {
+        if (!(((const volatile mt_desc *)r->descriptors)[slot].ctrl&MT_DMA_DONE)) break;
+        ++count;
+    }
+    return count;
+}
+
 int mt_rx_receive(mt_rx_ring *r, const uint8_t *pool, uint8_t *output,
                   uint32_t capacity, uint32_t *length, const mt_rx_io *io) {
     mt_desc *d;

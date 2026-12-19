@@ -23,7 +23,9 @@ The build checks the native AMD64 image and empty embedded certificate table, th
 
 ## Experimental WiFiCx image
 
-The managed-station target adds WiFiCx and NetAdapterCx to the existing MT7925 KMDF driver. It starts the station from the Windows Plug and Play device and uses its firmware-reported MAC address. The adapter reports a disconnected link. Router scanning, association, keys, packet I/O and the AWDL client binding still need implementation for this target. A power cycle also needs support for allocating a new DMA generation. The build produces a link-test image without an INF or catalog.
+The managed-station target adds WiFiCx and NetAdapterCx to the existing MT7925 KMDF driver. It starts the station from the Windows Plug and Play device and uses its firmware-reported MAC address. The link starts disconnected. Router association, key management, packet I/O, and the AWDL client binding still need implementation for this target. A power cycle also needs support for allocating a new DMA generation. The build produces a link-test image without an INF or catalog.
+
+The WiFiCx scan handler reports measured infrastructure beacons from the configured 5 GHz channel. It accepts a single passive or automatic scan, preserves the current channel, and restores the station receive filter when the scan finishes or is cancelled. Already-queued frames are excluded from new scan results. When the monitor owns the receive queue, the scan observes its output without consuming the queue separately. The target still needs the Windows radio-state command and a hardware test of scanning through the Windows network chooser. [WiFiCx scan contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/oid-wdi-task-scan)
 
 Use the verified firmware images and license from a [local bundle](bundle.md) and choose a 5 GHz channel allowed in the machine's actual region. The build checks both firmware hashes and the license, embeds the unchanged firmware bytes, and verifies the bundle is present in the image.
 
