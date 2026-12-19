@@ -6,7 +6,7 @@ The Windows driver is experimental. This project has **no production driver-sign
 powershell.exe -NoProfile -File .\tests\Driver.Tests.ps1
 ```
 
-Installation replaces the normal Wi-Fi driver for the entire PC. The card stays dedicated after AWDL stops and after a restart. An incorrect or unstable kernel driver can interrupt networking or crash Windows. Use a disposable lab system with a separate connection and local access. Save a trusted copy of the original MediaTek driver outside the PC before proceeding. Never run this over a connection that uses the target card.
+Installation replaces the selected card's Windows driver. The default dedicated package keeps the card assigned to AirDrop after AWDL stops and after a restart. An incorrect or unstable kernel driver can interrupt networking or crash Windows. Use a disposable lab system with a separate connection and local access. Save a trusted copy of the original MediaTek driver outside the PC before proceeding. Never run this over a connection that uses the target card.
 
 ## Requirements
 
@@ -48,7 +48,27 @@ The installer stages a verified copy in `%ProgramFiles%\AWDL-MT7925-Recovery\can
 
 [Windows PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) stages the test driver. If Windows keeps the stock driver after successful staging, the script uses [WDK DevCon Update](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-update) for the supported hardware ID. An install error after staging starts triggers a rollback attempt. Verify `mt7925_bringup`, class `System` and problem code 0 before [starting a session](session.md). For the session's `-DriverHash`, hash the signed SYS, since signing changes the file.
 
-## Restore Wi-Fi
+## Try the managed Wi-Fi package
+
+Use a signed copy of the experimental [WiFiCx package](build-driver.md#experimental-wificx-image) in a folder with just `mt7925_wificx.inf`, `mt7925_wificx.sys`, and `mt7925_wificx.cat`. The managed trial accepts the working stock driver or this project's pinned dedicated INF as its starting point. It exports and verifies whichever package was running so the trial can return to that exact driver.
+
+```powershell
+.\tools\Driver.ps1 -PackageKind Managed -Action Install -Package $package -SignerThumbprint $signer @tools
+.\tools\Driver.ps1 -Action Check
+```
+
+Check for `mt7925_wificx` in class `Net` with problem code 0. That check verifies that the driver loaded. Use the [managed-station test](session.md#observe-windows-wi-fi-authorization) to check router connectivity and AirDrop separately. The trial keeps its recovery copy in `%ProgramFiles%\AWDL-MT7925-Managed-Recovery`.
+
+Stop the watcher and AWDL session before restoring.
+
+```powershell
+.\tools\Driver.ps1 -PackageKind Managed -Action Restore @tools
+.\tools\Driver.ps1 -Action Check
+```
+
+Restore verifies the recorded original and removes the exact managed package. If Windows selects a different driver after removal, the script attempts to rebind the saved original. The mocked trial covers restoring the dedicated driver. The managed install and rollback still need a live test.
+
+## Restore Wi-Fi after a dedicated installation
 
 Stop the session, wait for radio shutdown, then use the same tool paths and original PC. Restore expects a backup made by this script.
 

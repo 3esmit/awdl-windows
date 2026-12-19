@@ -1,7 +1,8 @@
-# Explicit operations for one dedicated card. See docs/driver.md first.
+# Explicit operations for one MT7925 card. See docs/driver.md first.
 [CmdletBinding()]
 param(
     [ValidateSet('Check','Install','Restore')][string]$Action = 'Check',
+    [ValidateSet('Dedicated','Managed')][string]$PackageKind = 'Dedicated',
     [string]$Package,
     [string]$SignerThumbprint,
     [string]$SignTool,
@@ -10,9 +11,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $subsystem = 'PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B'
 $hardware = "$subsystem&REV_00"
-$infDigest = '88C4519F5BBB3AF683AE0E198A0E013DB7831755473581CEFFD85D125103564C'
-$backup = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'AWDL-MT7925-Recovery'
 $native = Join-Path ([Environment]::SystemDirectory) 'pnputil.exe'
+
+function Get-PackageProfile($Kind) {
+    if ($Kind -eq 'Managed') {
+        return [pscustomobject]@{ Driver='mt7925_wificx'; Class='Net'; InfSize=1596
+            Digest='1D72ED8B8B18198B8FFA49624E721675CAF58A6A3272264C6B0ECF79CA0CEC34'
+            Recovery='AWDL-MT7925-Managed-Recovery' }
+    }
+    [pscustomobject]@{ Driver='mt7925_bringup'; Class='System'; InfSize=1160
+        Digest='88C4519F5BBB3AF683AE0E198A0E013DB7831755473581CEFFD85D125103564C'
+        Recovery='AWDL-MT7925-Recovery' }
+}
 
 function Get-Card {
     # DevCon can update every matching device. Restoration matches the subsystem without REV_00.
@@ -51,11 +61,11 @@ function Wait-Ready($Id, $Driver, $Class, $Inf) {
     return $false
 }
 
-function Get-StagedInf {
+function Get-StagedInf($TestPackage) {
     # Published INF names vary by machine. Never remove a package by name alone.
     $matchesFound = @(Get-ChildItem -Path "$env:SystemRoot\INF\oem*.inf" -File | Where-Object {
-        $_.Name -match '^oem[0-9]+\.inf$' -and $_.Length -eq 1160 -and
-        (Get-FileHash -LiteralPath $_.FullName).Hash -eq $infDigest
+        $_.Name -match '^oem[0-9]+\.inf$' -and $_.Length -eq $TestPackage.InfSize -and
+        (Get-FileHash -LiteralPath $_.FullName).Hash -eq $TestPackage.Digest
     })
     if ($matchesFound.Count -gt 1) { throw 'Multiple matching driver packages. Inspect the driver store manually.' }
     if ($matchesFound.Count) { return $matchesFound[0].Name }
@@ -79,7 +89,7 @@ function Invoke-DriverTool($Tool, [string[]]$Arguments) {
     }
 }
 
-function Assert-Package($Folder, $Base, $Thumbprint) {
+function Assert-Package($Folder, $Base, $Thumbprint, $ExpectedInf) {
     $catalog = Join-Path $Folder "$Base.cat"
     $files = @(Get-ChildItem -LiteralPath $Folder -Force)
     if ($Thumbprint -and $files.Count -ne 3) { throw 'Expected only the signed SYS, INF and CAT.' }
@@ -94,45 +104,58 @@ function Assert-Package($Folder, $Base, $Thumbprint) {
         $binary = Get-AuthenticodeSignature -LiteralPath "$Folder\$Base.sys"
         if ($binary.Status -ne 'Valid' -or $binary.SignerCertificate.Thumbprint -ne $Thumbprint -or
             $signature.SignerCertificate.Thumbprint -ne $Thumbprint) { throw 'Unexpected test package signer.' }
-        if ((Get-FileHash -LiteralPath "$Folder\$Base.inf").Hash -ne $infDigest) { throw 'Unexpected diagnostic INF.' }
+        if ((Get-FileHash -LiteralPath "$Folder\$Base.inf").Hash -ne $ExpectedInf) { throw 'Unexpected diagnostic INF.' }
     }
     foreach ($ext in 'inf','sys') {
         Invoke-DriverTool $SignTool @('verify','/pa','/c',$catalog,"$Folder\$Base.$ext")
     }
 }
 
-function Assert-Stock($Info) {
+function Assert-RecoveryPackage($Info, $TestPackage) {
+    $allowed = ($Info.Driver -eq 'mtkwecx' -and $Info.Class -eq 'Net') -or
+        ($TestPackage.Driver -eq 'mt7925_wificx' -and $Info.Driver -eq 'mt7925_bringup' -and $Info.Class -eq 'System')
+    if (!$allowed) { throw 'Unexpected original driver in recovery data.' }
     if ($Info.Inf -notmatch '^oem[0-9]+\.inf$' -or
         (Get-FileHash -LiteralPath "$env:SystemRoot\INF\$($Info.Inf)").Hash -ne
-        (Get-FileHash -LiteralPath "$backup\stock\mtkwecx.inf").Hash) {
+        (Get-FileHash -LiteralPath "$backup\stock\$($Info.Driver).inf").Hash) {
         throw 'The exported driver does not match the original driver in the Windows driver store.'
     }
-    Assert-Package "$backup\stock" 'mtkwecx' $null
+    Assert-Package "$backup\stock" $Info.Driver $null
 }
 
-function Restore-Stock($Info) {
+function Restore-Original($Info, $TestPackage) {
     Assert-Idle $Info.Id
-    Assert-Stock $Info
-    $diagnostic = Get-StagedInf
+    # Existing dedicated snapshots recorded the card and OEM INF only.
+    if (!$Info.Driver -and !$Info.Class -and $TestPackage.Driver -eq 'mt7925_bringup') {
+        $Info = [pscustomobject]@{ Id=$Info.Id; Inf=$Info.Inf; Driver='mtkwecx'; Class='Net' }
+    }
+    Assert-RecoveryPackage $Info $TestPackage
+    $diagnostic = Get-StagedInf $TestPackage
+    $card = Get-Card
+    if ($card.Id -ne $Info.Id -or ($card.Inf -ne $Info.Inf -and
+        (!$diagnostic -or $card.Inf -ne $diagnostic -or $card.Driver -ne $TestPackage.Driver))) {
+        throw 'Unexpected active driver. Inspect Device Manager before continuing.'
+    }
     if ($diagnostic) {
-        $card = Get-Card
-        if ($card.Id -ne $Info.Id -or $card.Inf -notin $diagnostic,$Info.Inf) {
-            throw 'Unexpected active driver. Inspect Device Manager before continuing.'
-        }
         Invoke-DriverTool $native @('/delete-driver',$diagnostic,'/uninstall')
     }
-    if (!(Wait-Ready $Info.Id 'mtkwecx' 'Net' $Info.Inf)) {
+    if (!(Wait-Ready $Info.Id $Info.Driver $Info.Class $Info.Inf)) {
         Assert-Idle $Info.Id
-        Invoke-DriverTool $DevCon @('update',"$backup\stock\mtkwecx.inf",$subsystem)
-        if (!(Wait-Ready $Info.Id 'mtkwecx' 'Net' $Info.Inf)) { throw 'Stock driver did not start.' }
+        Invoke-DriverTool $DevCon @('update',"$backup\stock\$($Info.Driver).inf",$subsystem)
+        if (!(Wait-Ready $Info.Id $Info.Driver $Info.Class $Info.Inf)) { throw 'The original driver did not start.' }
     }
-    if (Get-StagedInf) { throw 'Diagnostic package is still staged.' }
-    Write-Output "Stock Wi-Fi driver active. Keep or archive the recovery folder $backup."
+    if (Get-StagedInf $TestPackage) { throw 'Diagnostic package is still staged.' }
+    Write-Output "Original driver $($Info.Driver) active. Keep or archive the recovery folder $backup."
 }
 
-function Install-Radio($Info) {
-    if ($Info.Inf -notmatch '^oem[0-9]+\.inf$' -or !(Test-Ready $Info $Info.Id 'mtkwecx' 'Net' $Info.Inf)) {
-        throw 'Expected the active stock MediaTek Wi-Fi driver.'
+function Install-Radio($Info, $TestPackage) {
+    $source = Get-PackageProfile 'Dedicated'
+    $stock = Test-Ready $Info $Info.Id 'mtkwecx' 'Net' $Info.Inf
+    $dedicated = $TestPackage.Driver -eq 'mt7925_wificx' -and $Info.Inf -match '^oem[0-9]+\.inf$' -and
+        (Test-Ready $Info $Info.Id $source.Driver $source.Class $Info.Inf) -and
+        (Get-FileHash -LiteralPath "$env:SystemRoot\INF\$($Info.Inf)").Hash -eq $source.Digest
+    if ($Info.Inf -notmatch '^oem[0-9]+\.inf$' -or (!$stock -and !$dedicated)) {
+        throw 'Expected an approved working MT7925 driver for this test.'
     }
     if ($SignerThumbprint -notmatch '^[0-9a-f]{40}$' -or !$Package) {
         throw 'Supply -Package and -SignerThumbprint from the trusted signing environment.'
@@ -140,38 +163,38 @@ function Install-Radio($Info) {
     if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control').SystemStartOptions -notmatch '\bTESTSIGNING\b') {
         throw 'Requires an existing driver test environment.'
     }
-    if (Get-StagedInf) { throw 'Diagnostic package already staged.' }
-    Assert-Package $Package 'mt7925_bringup' $SignerThumbprint
+    if (Get-StagedInf $TestPackage) { throw 'Diagnostic package already staged.' }
+    Assert-Package $Package $TestPackage.Driver $SignerThumbprint $TestPackage.Digest
     # Never overwrite a backup, even after an interrupted install. Stage in an admin-owned directory.
     $null = New-Item -ItemType Directory -Path $backup
     $null = New-Item -ItemType Directory -Path "$backup\stock","$backup\candidate"
     foreach ($ext in 'inf','sys','cat') {
-        Copy-Item -LiteralPath "$Package\mt7925_bringup.$ext" -Destination "$backup\candidate"
+        Copy-Item -LiteralPath "$Package\$($TestPackage.Driver).$ext" -Destination "$backup\candidate"
     }
-    Assert-Package "$backup\candidate" 'mt7925_bringup' $SignerThumbprint
+    Assert-Package "$backup\candidate" $TestPackage.Driver $SignerThumbprint $TestPackage.Digest
     Invoke-DriverTool $native @('/export-driver',$Info.Inf,"$backup\stock")
-    Assert-Stock $Info
-    $Info | Select-Object Id,Inf | ConvertTo-Json | Set-Content -LiteralPath "$backup\device.json" -Encoding UTF8
+    Assert-RecoveryPackage $Info $TestPackage
+    $Info | Select-Object Id,Inf,Driver,Class | ConvertTo-Json | Set-Content -LiteralPath "$backup\device.json" -Encoding UTF8
     Assert-Idle $Info.Id
-    if ((Get-Card).Inf -ne $Info.Inf -or (Get-StagedInf)) { throw 'Driver selection changed.' }
-    $candidate = "$backup\candidate\mt7925_bringup.inf"
+    if ((Get-Card).Inf -ne $Info.Inf -or (Get-StagedInf $TestPackage)) { throw 'Driver selection changed.' }
+    $candidate = "$backup\candidate\$($TestPackage.Driver).inf"
     try {
         Invoke-DriverTool $native @('/add-driver',$candidate,'/install')
-        $published = Get-StagedInf
+        $published = Get-StagedInf $TestPackage
         if (!$published) { throw 'Diagnostic driver was not staged.' }
         # Windows can keep a higher-ranked Wi-Fi driver after staging the test package.
-        if (!(Wait-Ready $Info.Id 'mt7925_bringup' 'System' $published)) {
+        if (!(Wait-Ready $Info.Id $TestPackage.Driver $TestPackage.Class $published)) {
             Assert-Idle $Info.Id
             if ((Get-Card).Inf -ne $Info.Inf) { throw 'Unexpected driver selection.' }
             Invoke-DriverTool $DevCon @('update',$candidate,$hardware)
-            if (!(Wait-Ready $Info.Id 'mt7925_bringup' 'System' $published)) { throw 'Diagnostic driver failed to start.' }
+            if (!(Wait-Ready $Info.Id $TestPackage.Driver $TestPackage.Class $published)) { throw 'Diagnostic driver failed to start.' }
         }
     } catch {
         $reason = $_.Exception.Message
-        try { Restore-Stock $Info } catch { throw "$reason Recovery requires attention. $_" }
-        throw "$reason Stock driver restored."
+        try { Restore-Original $Info $TestPackage } catch { throw "$reason Recovery requires attention. $_" }
+        throw "$reason Original driver restored."
     }
-    Write-Output "Dedicated driver active. Stock Wi-Fi is offline on this adapter. Recovery files in $backup."
+    Write-Output "Test driver $($TestPackage.Driver) active. Recovery files in $backup."
 }
 
 if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
@@ -186,11 +209,13 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $SignTool = Get-VerifiedTool $SignTool 'signtool.exe'
 $DevCon = Get-VerifiedTool $DevCon 'devcon.exe'
 Assert-Idle $card.Id
+$testPackage = Get-PackageProfile $PackageKind
+$backup = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $testPackage.Recovery
 if ($Action -eq 'Install') {
-    Install-Radio $card
+    Install-Radio $card $testPackage
 } else {
     if ((Get-Item -LiteralPath $backup).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
         throw 'Unexpected recovery folder.'
     }
-    Restore-Stock (Get-Content -LiteralPath "$backup\device.json" -Raw | ConvertFrom-Json)
+    Restore-Original (Get-Content -LiteralPath "$backup\device.json" -Raw | ConvertFrom-Json) $testPackage
 }

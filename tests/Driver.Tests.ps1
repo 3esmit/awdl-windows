@@ -18,9 +18,13 @@ function Expect-Failure([scriptblock]$Operation, $Pattern) {
 $subsystem = 'PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B'
 $hardware = "$subsystem&REV_00"
 $id = "$hardware\test"
-$infDigest = (Get-FileHash -LiteralPath "$PSScriptRoot\..\driver\mt7925\mt7925_bringup.inf").Hash
-if ($infDigest -ne '88C4519F5BBB3AF683AE0E198A0E013DB7831755473581CEFFD85D125103564C') {
-    throw 'The INF bytes must match the pinned diagnostic package.'
+$dedicatedPackage = Get-PackageProfile 'Dedicated'
+$managedPackage = Get-PackageProfile 'Managed'
+foreach ($spec in $dedicatedPackage,$managedPackage) {
+    $inf = if ($spec.Driver -eq 'mt7925_wificx') { 'managed\mt7925_wificx.inf' } else { 'mt7925_bringup.inf' }
+    $path = "$PSScriptRoot\..\driver\mt7925\$inf"
+    if ((Get-Item -LiteralPath $path).Length -ne $spec.InfSize -or
+        (Get-FileHash -LiteralPath $path).Hash -ne $spec.Digest) { throw 'The INF bytes must match the pinned test package.' }
 }
 $native = 'mock-pnp'
 $SignTool = 'mock-sign'
@@ -29,17 +33,23 @@ $Package = 'package'
 $SignerThumbprint = 'A' * 40
 $backup = 'backup'
 $events = [Collections.Generic.List[string]]::new()
+$testPackage = $dedicatedPackage
+$liveDriver = 'mtkwecx'
+$liveClass = 'Net'
+$liveInf = 'oem42.inf'
+$originalInf = $liveInf
+$originalDriver = $liveDriver
 
 function Get-PnpDevice([switch]$PresentOnly) {
     if (!$PresentOnly) { throw 'Only present devices should be used' }
-    foreach ($target in $targets) { [pscustomobject]@{ InstanceId=$target; Class='Net' } }
+    foreach ($target in $targets) { [pscustomobject]@{ InstanceId=$target; Class=$liveClass } }
 }
 function Get-PnpDeviceProperty($InstanceId,$KeyName) {
     foreach ($key in $KeyName) {
         $data = switch ($key) {
             'DEVPKEY_Device_ProblemCode' { 0 }
-            'DEVPKEY_Device_DriverInfPath' { 'oem42.inf' }
-            'DEVPKEY_Device_Service' { 'mtkwecx' }
+            'DEVPKEY_Device_DriverInfPath' { $liveInf }
+            'DEVPKEY_Device_Service' { $liveDriver }
             default { throw 'Unexpected property' }
         }
         [pscustomobject]@{ KeyName=$key; Data=$data }
@@ -50,13 +60,15 @@ function Get-NetAdapter([switch]$IncludeHidden) {}
 function Get-CimInstance($ClassName,$Filter) { [pscustomobject]@{ Started=$true } }
 function Get-ChildItem($LiteralPath,$Path,[switch]$Force,[switch]$File) {
     if ($Path) {
-        foreach ($inf in $staged) { [pscustomobject]@{ Name=$inf; FullName=$inf; Length=1160 } }
+        foreach ($inf in $staged) { [pscustomobject]@{ Name=$inf; FullName=$inf; Length=$testPackage.InfSize } }
     } else {
         foreach ($n in 'sys','cat','inf') { [pscustomobject]@{ Attributes=[IO.FileAttributes]::Normal } }
     }
 }
 function Get-FileHash($LiteralPath) {
-    [pscustomobject]@{ Hash = if ($LiteralPath -eq $mismatch) { 'wrong' } else { $infDigest } }
+    [pscustomobject]@{ Hash = if ($LiteralPath -eq $mismatch) { 'wrong' }
+        elseif ($LiteralPath -like '*mt7925_wificx.inf' -or $LiteralPath -in $staged) { $testPackage.Digest }
+        else { $dedicatedPackage.Digest } }
 }
 function Get-AuthenticodeSignature($LiteralPath) {
     [pscustomobject]@{
@@ -77,8 +89,9 @@ function Invoke-DriverTool($Tool,$Arguments) {
     }
     $events.Add($Arguments[0])
     switch ($Arguments[0]) {
-        '/export-driver' { if ($Arguments[1] -ne 'oem42.inf') { throw 'Unexpected stock export' } }
+        '/export-driver' { if ($Arguments[1] -ne $originalInf) { throw 'Unexpected original export' } }
         '/add-driver' {
+            if ($Arguments[1] -ne "backup\candidate\$($testPackage.Driver).inf") { throw 'Unexpected staged path' }
             $script:staged = @('oem90.inf')
             if ($installFails) { throw 'Simulated install failure' }
         }
@@ -88,12 +101,24 @@ function Invoke-DriverTool($Tool,$Arguments) {
             }
             $script:staged = @()
         }
-        'update' { if ($Arguments[2] -ne $hardware) { throw 'Unexpected DevCon target' } }
+        'update' {
+            if (!(($Arguments[2] -eq $hardware -and $Arguments[1] -eq "backup\candidate\$($testPackage.Driver).inf") -or
+                ($Arguments[2] -eq $subsystem -and $Arguments[1] -eq "backup\stock\$originalDriver.inf"))) {
+                throw 'Unexpected DevCon target'
+            }
+            if ($Arguments[1] -eq "backup\stock\$originalDriver.inf") { $script:reboundOriginal = $true }
+        }
         default { throw 'Unexpected driver operation' }
     }
 }
 function Wait-Ready($Id,$Driver,$Class,$Inf) {
-    return ($Driver -eq 'mtkwecx' -or !$requireUpdate -or $events.Contains('update'))
+    if ($Driver -eq $originalDriver) {
+        return $Inf -eq $originalInf -and (!$requireOriginalRebind -or $reboundOriginal)
+    }
+    if ($Driver -ne $testPackage.Driver -or $Class -ne $testPackage.Class -or $Inf -ne 'oem90.inf') {
+        throw 'Unexpected candidate identity'
+    }
+    return !$requireUpdate -or $events.Contains('update')
 }
 
 $targets = @()
@@ -106,35 +131,65 @@ $targets = @($id)
 $card = Get-Card
 if (!(Test-Ready $card $id 'mtkwecx' 'Net' 'oem42.inf')) { throw 'Stock lookup failed' }
 $active = $true
-Expect-Failure { Restore-Stock $card } 'Stop the radio'
+Expect-Failure { Restore-Original $card $testPackage } 'Stop the radio'
 $active = $false
-Expect-Failure { Restore-Stock ([pscustomobject]@{Id='other'}) } 'target changed'
+Expect-Failure { Restore-Original ([pscustomobject]@{Id='other'}) $testPackage } 'target changed'
 $staged = @('oem90.inf','oem91.inf')
-Expect-Failure { Restore-Stock $card } 'Multiple matching'
+Expect-Failure { Restore-Original $card $testPackage } 'Multiple matching'
 $staged = @('oem90.inf')
-Expect-Failure { Install-Radio $card } 'already staged'
+Expect-Failure { Install-Radio $card $testPackage } 'already staged'
 $staged = @()
 $unsigned = $true
-Expect-Failure { Install-Radio $card } 'Untrusted catalog'
+Expect-Failure { Install-Radio $card $testPackage } 'Untrusted catalog'
 $unsigned = $false
 Expect-Failure { Assert-Package $Package 'mt7925_bringup' ('B' * 40) } 'Unexpected test package signer'
 $mismatch = 'package\mt7925_bringup.inf'
-Expect-Failure { Install-Radio $card } 'Unexpected diagnostic INF'
+Expect-Failure { Install-Radio $card $testPackage } 'Unexpected diagnostic INF'
 $mismatch = 'backup\stock\mtkwecx.inf'
-Expect-Failure { Restore-Stock $card } 'exported driver'
+Expect-Failure { Restore-Original $card $testPackage } 'exported driver'
 $mismatch = $null
 $invalidFile = 'package\mt7925_bringup.sys'
-Expect-Failure { Install-Radio $card } 'Catalog mismatch'
+Expect-Failure { Install-Radio $card $testPackage } 'Catalog mismatch'
 $invalidFile = $null
 if ($events.Count) { throw 'A rejected request changed state' }
 
 $installFails = $true
-Expect-Failure { Install-Radio $card } 'Stock driver restored'
+Expect-Failure { Install-Radio $card $testPackage } 'Original driver restored'
 if (($events -join ',') -ne '/export-driver,save,/add-driver,/delete-driver') { throw 'Rollback failed' }
 $events.Clear()
 $installFails = $false
 $requireUpdate = $true
-$null = Install-Radio $card
-$null = Restore-Stock $card
+$null = Install-Radio $card $testPackage
+$null = Restore-Original ([pscustomobject]@{ Id=$id; Inf=$originalInf }) $testPackage
 if (($events -join ',') -ne '/export-driver,save,/add-driver,update,/delete-driver') { throw 'Unexpected lifecycle' }
+
+$events.Clear()
+$testPackage = $managedPackage
+$liveDriver = $dedicatedPackage.Driver
+$liveClass = $dedicatedPackage.Class
+$liveInf = 'oem17.inf'
+$originalInf = $liveInf
+$originalDriver = $liveDriver
+$card = Get-Card
+$mismatch = "$env:SystemRoot\INF\$liveInf"
+Expect-Failure { Install-Radio $card $testPackage } 'approved working'
+$mismatch = $null
+if ($events.Count) { throw 'Unexpected mutation for an unrecognized dedicated package' }
+$installFails = $true
+Expect-Failure { Install-Radio $card $testPackage } 'Original driver restored'
+if (($events -join ',') -ne '/export-driver,save,/add-driver,/delete-driver') { throw 'Managed trial did not restore the dedicated package' }
+$installFails = $false
+$events.Clear()
+$null = Install-Radio $card $testPackage
+$liveInf = 'oem91.inf'
+Expect-Failure { Restore-Original $card $testPackage } 'Unexpected active driver'
+if ($events.Contains('/delete-driver')) { throw 'Restore removed a package with an unexpected driver active' }
+$liveInf = 'oem90.inf'
+$liveDriver = $managedPackage.Driver
+$liveClass = $managedPackage.Class
+$requireOriginalRebind = $true
+$null = Restore-Original $card $testPackage
+if (($events -join ',') -ne '/export-driver,save,/add-driver,update,/delete-driver,update' -or !$reboundOriginal) {
+    throw 'Managed trial did not rebind the original dedicated package'
+}
 Write-Output 'Mock driver lifecycle tests passed.'
