@@ -13,7 +13,8 @@ static int address_equal(const uint8_t *a,const uint8_t *b,uint32_t size) {
 static int managed_awdl_frame(const uint8_t *frame,uint32_t bytes) {
     static const uint8_t bssid[]={0,0x25,0,0xff,0x94,0x73};
     static const uint8_t action[]={0x7f,0,0x17,0xf2,8};
-    static const uint8_t ipv6[]={0xaa,0xaa,3,0,0,0,0x86,0xdd};
+    /* Apple SNAP, protocol 0x0800, followed by the AWDL data magic. */
+    static const uint8_t data_prefix[]={0xaa,0xaa,3,0,0x17,0xf2,8,0,3,4};
     uint32_t header;
     if (bytes<24 || (frame[1]&0xc7u) || (frame[22]&15u) ||
         !address_equal(frame+16,bssid,sizeof(bssid))) return 0;
@@ -21,7 +22,12 @@ static int managed_awdl_frame(const uint8_t *frame,uint32_t bytes) {
         return bytes>=24+sizeof(action) && address_equal(frame+24,action,sizeof(action));
     if (frame[0]!=8 && frame[0]!=0x88u) return 0;
     header=frame[0]==0x88u ? 26u : 24u;
-    return bytes>=header+sizeof(ipv6) && address_equal(frame+header,ipv6,sizeof(ipv6));
+    /* Skip the AWDL sequence number, validate its reserved field and type,
+     * then check the enclosed IPv6 header. */
+    if (bytes<header+16u+40u) return 0;
+    const uint8_t *data=frame+header;
+    return address_equal(data,data_prefix,sizeof(data_prefix)) && !data[12] && !data[13] &&
+        data[14]==0x86u && data[15]==0xddu && (data[16]>>4)==6u;
 }
 static int managed_awdl_record(const mt_radio_session *s,const uint8_t *record,uint32_t size) {
     uint32_t frame,size_without_fcs;

@@ -1095,6 +1095,38 @@ static void managed_awdl_abi(void) {
     request(MT_RADIO_ADDRESS,v2,sizeof(v2),MT_OK);
     request(MT_RADIO_AWDL,resume,sizeof(resume),MT_OK);
     CHECK(word(20) && s->station_bound && !memcmp(s->join.bssid,ap,6));
+
+    /* OWL puts an Apple SNAP header and an AWDL header before IPv6. */
+    static const uint8_t awdl_ipv6[]={
+        0xaa,0xaa,3,0,0x17,0xf2,8,0, 3,4,0x31,0,0,0,0x86,0xdd,
+        0x60,0,0,0,0,0,0x3b,64
+    };
+    const uint32_t data_size=26+16+40;
+    uint8_t data_request[16+26+16+40]={1,0,0,0,18,0,0,0,1,0,0,0,26+16+40,0,0,0};
+    uint8_t *data_frame=data_request+16;
+    data_frame[0]=0x88;
+    memset(data_frame+4,0xff,6);
+    memcpy(data_frame+10,v2+4,6);
+    memcpy(data_frame+16,bssid,sizeof(bssid));
+    memcpy(data_frame+26,awdl_ipv6,sizeof(awdl_ipv6));
+    data_frame[26+14]=8;data_frame[26+15]=0; /* IPv4 remains outside the bridge. */
+    CHECK(mt_radio_request(&radio,MT_RADIO_TX,data_request,sizeof(data_request),reply,sizeof(reply),&written)==MT_INVALID);
+    data_frame[26+14]=0x86;data_frame[26+15]=0xdd;
+    --data_request[12];
+    CHECK(mt_radio_request(&radio,MT_RADIO_TX,data_request,sizeof(data_request)-1,reply,sizeof(reply),&written)==MT_INVALID);
+    ++data_request[12];
+    CHECK(mt_radio_request(&radio,MT_RADIO_TX,data_request,sizeof(data_request),reply,sizeof(reply),&written)==MT_OK);
+    CHECK(written==MT_RADIO_REPLY_BYTES && word(8)==MT_OK);
+    CHECK(mt_raw_tx_dma(&tx,tx.ring.head)==MT_OK);
+    join_tx_release(word(88));
+
+    dma=join_rx_pool+128u*runtime.data_rx.tail;
+    memset(dma,0,32+data_size);
+    dma[0]=(uint8_t)(32+data_size);dma[3]=2u<<3;dma[13]=149;
+    memcpy(dma+32,data_frame,data_size);
+    dma[32+10]^=4;
+    join_rx_desc[runtime.data_rx.tail].ctrl=MT_DMA_DONE|MT_DMA_LAST0|((32+data_size)<<16);
+    CHECK(mt_radio_request(&radio,MT_RADIO_POLL,NULL,0,poll,sizeof(poll),&written)==MT_OK && written>MT_RADIO_REPLY_BYTES);
 }
 
 typedef struct rearm_allocations {
