@@ -28,6 +28,22 @@ typedef struct mt_data_allocator {
     void (*release)(void *,void *);
 } mt_data_allocator;
 
+/* Bind owned, complete allocations to a fresh, inactive software runtime.
+ * The caller must already have proved that any earlier DMA has stopped. */
+static inline int mt_data_memory_bind(const mt_data_memory *m,mt_mcu_runtime *runtime,
+    mt_raw_tx *tx,uint32_t *states,uint32_t *slots) {
+    const mt_data_block *rx=&m->blocks[0],*td=&m->blocks[MT_DATA_TX_DESC_BLOCK],*tp=&m->blocks[MT_DATA_TX_POOL_BLOCK];
+    uint32_t i;
+    for (i=0;i<MT_DATA_BLOCKS;++i)
+        if (!m->blocks[i].handle) return MT_INVALID;
+    int result=mt_runtime_prepare_data_rx_banked(runtime,(mt_desc *)rx->virtual_address,
+        rx->address,MT_DATA_RX_DESCRIPTOR_BYTES,m->banks,MT_DATA_RX_BANK_COUNT);
+    if (!result) result=mt_runtime_prepare_data_tx(runtime,tx,(mt_desc *)td->virtual_address,
+        td->address,MT_DATA_TX_DESCRIPTOR_BYTES,tp->virtual_address,tp->address,
+        MT_DATA_TX_POOL_BYTES,states,slots);
+    return result;
+}
+
 /* Shared by the WDF adapter and the offline allocation-failure consumer.
  * Partial failure deliberately retains every successful allocation. Only the
  * caller's existing ReleaseHardware fence permits mt_data_memory_release. */
@@ -35,8 +51,6 @@ static inline int mt_data_memory_prepare(mt_data_memory *m,mt_data_allocation *d
     const mt_data_allocator *allocator,mt_mcu_runtime *runtime,mt_raw_tx *tx,
     uint32_t *states,uint32_t *slots) {
     uint32_t i,bytes,stage,bank;
-    int result;
-    mt_data_block *rd,*td,*tp;
     if (!m || !diagnostic || !allocator || !allocator->create || !allocator->release ||
         !runtime || !tx || !states || !slots || m->attempted) return MT_INVALID;
     for (i=0;i<MT_DATA_BLOCKS;++i) if (m->blocks[i].handle) return MT_INVALID;
@@ -56,13 +70,7 @@ static inline int mt_data_memory_prepare(mt_data_memory *m,mt_data_allocation *d
             m->banks[bank].bytes=bytes;
         }
     }
-    rd=&m->blocks[0];td=&m->blocks[MT_DATA_TX_DESC_BLOCK];tp=&m->blocks[MT_DATA_TX_POOL_BLOCK];
-    result=mt_runtime_prepare_data_rx_banked(runtime,(mt_desc *)rd->virtual_address,
-        rd->address,MT_DATA_RX_DESCRIPTOR_BYTES,m->banks,MT_DATA_RX_BANK_COUNT);
-    if (!result) result=mt_runtime_prepare_data_tx(runtime,tx,(mt_desc *)td->virtual_address,
-        td->address,MT_DATA_TX_DESCRIPTOR_BYTES,tp->virtual_address,tp->address,
-        MT_DATA_TX_POOL_BYTES,states,slots);
-    return result;
+    return mt_data_memory_bind(m,runtime,tx,states,slots);
 }
 
 /* Not a STOP operation. The platform first revokes/zeros all runtime users,

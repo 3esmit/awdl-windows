@@ -68,4 +68,7 @@ MT_API int mt_radio_request(mt_radio_device *,uint32_t,const uint8_t *,uint32_t,
 /* Last handle/D0Exit: stop while powered. Surprise removal: revoke without
  * touching MMIO. Both keep all allocations owned by the platform. */
 MT_API int mt_radio_device_close(mt_radio_device *,uint32_t hardware_available);
+/* Managed D0 resume after a confirmed stop. Rebinds coherent memory to an
+ * empty software generation. PnP retains ownership of the allocations. */
+int mt_radio_station_rearm(mt_radio_device *,const mt_data_memory *);
 #endif

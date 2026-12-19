@@ -51,6 +51,39 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     }
     return d->session.attempted ? mt_radio_stop(&d->session) : MT_OK;
 }
+
+int mt_radio_station_rearm(mt_radio_device *d,const mt_data_memory *data) {
+    int error;
+    if (!d || !d->managed_station || !data || !d->chip || !d->runtime) return MT_INVALID;
+    mt_mcu_runtime *r=d->runtime;
+    mt_raw_tx *tx=r->data_tx;
+    const mt_chip *chip=d->chip;
+    const mt_radio_session *session=&d->session;
+    /* Software disarm and a power transition alone cannot prove the old
+     * descriptors safe to touch. Require an acknowledged hardware fence. */
+    if (!d->start_attempted || !chip->attempted || !chip->published || !chip->quiescent ||
+        chip->start_error || chip->stop_error || chip->runtime!=r || !session->stopped ||
+        session->stage!=12 || session->error || session->stop_error || session->ready ||
+        session->runtime!=r || session->chip!=chip || !r->used || !r->sealed ||
+        r->active || !r->mcu_banks || r->mcu_bank_count!=MT_MCU_BANK_COUNT ||
+        !tx || tx->active || !tx->prepared) return MT_INVALID;
+    const mt_pcie_io io=r->hardware;
+    mt_desc *const desc=r->command.descriptors;
+    const uint64_t address=r->descriptor_address;
+    const mt_rx_bank *const banks=r->mcu_banks;
+    uint32_t *const states=tx->states,*const slots=tx->slots;
+    const uint64_t next_generation=session->station_generation+1u;
+
+    mt_pcie_clear_key_commands(&r->mcu);
+    mt_secure_zero(r,sizeof(*r));
+    mt_secure_zero(tx,sizeof(*tx));
+    mt_secure_zero(d->chip,sizeof(*d->chip));
+    mt_secure_zero(&d->session,sizeof(d->session));
+    d->session.station_generation=next_generation;
+    error=mt_runtime_prepare_banked(r,&io,desc,address,MT_DESCRIPTOR_BYTES,banks,MT_MCU_BANK_COUNT);
+    if (!error) error=mt_data_memory_bind(data,r,tx,states,slots);
+    return error;
+}
 static void reply(mt_radio_device *d,int result,uint32_t token,uint32_t bytes,uint8_t *out) {
     mt_radio_session *s=&d->session;
     uint32_t i,ready=s->ready && s->channel.monitor && d->runtime->active && !s->stopped && !s->error;

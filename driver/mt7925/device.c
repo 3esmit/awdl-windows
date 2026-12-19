@@ -82,6 +82,9 @@ static void MtReleaseDataBuffer(void *context,void *handle) {
 
 static VOID MtFreeResources(MT_DEVICE *ctx) {
     mt_data_allocator allocator;
+#ifdef MT7925_WIFICX
+    const uint64_t station_generation=ctx->radio.session.station_generation;
+#endif
     ctx->prepared = FALSE;
     /* Called only for prepare failure (no addresses ever published), or from
      * EvtDeviceReleaseHardware AFTER KMDF has powered the device off. A failed
@@ -93,6 +96,12 @@ static VOID MtFreeResources(MT_DEVICE *ctx) {
     RtlZeroMemory(&ctx->runtime, sizeof(ctx->runtime));
     RtlZeroMemory(&ctx->chip, sizeof(ctx->chip));
     RtlSecureZeroMemory(&ctx->radio, sizeof(ctx->radio));
+#ifdef MT7925_WIFICX
+    /* PnP can rebalance resources while a file handle from the previous
+     * generation still exists. Its WLAN observation must remain stale. */
+    ctx->radio.session.station_generation=station_generation;
+    ctx->station_luid=0;
+#endif
     RtlZeroMemory(&ctx->data_tx, sizeof(ctx->data_tx));
     ctx->powered = FALSE; ctx->writes_enabled = FALSE;
     allocator.context=ctx;allocator.create=MtCreateDataBuffer;allocator.release=MtReleaseDataBuffer;
@@ -326,7 +335,11 @@ NTSTATUS MtRelease(WDFDEVICE device, WDFCMRESLIST translated) {
 NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     MT_DEVICE *ctx = MtGetDevice(device);
     NTSTATUS status = STATUS_SUCCESS;
+#ifdef MT7925_WIFICX
+    BOOLEAN resume=FALSE;
+#else
     UNREFERENCED_PARAMETER(previous);
+#endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     if (!ctx->prepared || ctx->removed || ctx->failed) status = STATUS_INVALID_DEVICE_STATE;
     else ctx->powered = TRUE;
@@ -334,18 +347,30 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     if (NT_SUCCESS(status)) {
         /* Let the class extension consume a station owned by the PnP
          * device. An AWDL client's file handle cannot stop this generation. */
-        int error = MT_INVALID;
-        if (!ctx->chip.attempted) {
-            ctx->radio.managed_station=1;
-            ctx->radio.start_attempted=1;
-            ctx->writes_enabled = TRUE;
-            error = MtReadPlatform(device, &ctx->radio.platform);
-            if (!error) error = MtPrepareData(device);
-            if (!error) error = mt_radio_start_station(&ctx->radio.session, &ctx->chip, &ctx->runtime,
-                MtCxFirmware, MtCxFirmwareBytes, &MtCxRadioConfig, &ctx->radio.platform,
-                ctx->radio_scratch, sizeof(ctx->radio_scratch));
-            ctx->writes_enabled = FALSE;
+        int error=MT_OK;
+        const mt_nic_caps *nic=&ctx->radio.session.nic;
+        uint8_t previous_mac[6];
+        const uint32_t previous_streams=nic->nss,previous_bands=nic->bands;
+        resume=ctx->chip.attempted!=0;
+        if (resume) {
+            RtlCopyMemory(previous_mac,nic->mac,sizeof(previous_mac));
+            error=mt_radio_station_rearm(&ctx->radio,&ctx->data_memory);
         }
+        ctx->radio.managed_station=1;
+        ctx->radio.start_attempted=1;
+        ctx->writes_enabled=TRUE;
+        if (!error) error=MtReadPlatform(device,&ctx->radio.platform);
+        if (!error && !resume) error=MtPrepareData(device);
+        if (!error) error=mt_radio_start_station(&ctx->radio.session,&ctx->chip,&ctx->runtime,
+            MtCxFirmware,MtCxFirmwareBytes,&MtCxRadioConfig,&ctx->radio.platform,
+            ctx->radio_scratch,sizeof(ctx->radio_scratch));
+        if (!error && resume && (previous_streams!=nic->nss || previous_bands!=nic->bands ||
+            RtlCompareMemory(previous_mac,nic->mac,sizeof(previous_mac))!=sizeof(previous_mac))) {
+            /* The existing NETADAPTER still describes the original station. */
+            (void)mt_radio_device_close(&ctx->radio,1);
+            error=MT_INVALID;
+        }
+        ctx->writes_enabled=FALSE;
         if (error) {
             ctx->failed = TRUE;
             ctx->powered = FALSE;
@@ -357,7 +382,7 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 #ifdef MT7925_WIFICX
     if (NT_SUCCESS(status)) {
         MtCxEnableRadio(device);
-        status = MtCxPublishCapabilities(device, MtCxRadioConfig.primary, ctx->radio.session.nic.nss);
+        if (!resume) status=MtCxPublishCapabilities(device,MtCxRadioConfig.primary,ctx->radio.session.nic.nss);
         /* D0Exit may be skipped when D0Entry fails. Fence the active DMA
          * here before returning an error from the class extension. */
         if (!NT_SUCCESS(status)) (void)MtD0Exit(device, previous);
@@ -369,9 +394,11 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
 NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     MT_DEVICE *ctx = MtGetDevice(device);
     NTSTATUS status = STATUS_SUCCESS;
-    UNREFERENCED_PARAMETER(target);
 #ifdef MT7925_WIFICX
-    MtCxQuiesceTasks(device);
+    if (target==WdfPowerDeviceD3Final) MtCxQuiesceTasks(device);
+    else MtCxSuspendRadio(device);
+#else
+    UNREFERENCED_PARAMETER(target);
 #endif
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
 #ifdef MT7925_WIFICX

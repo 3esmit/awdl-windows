@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "radio_device.h"
+#include "mcu_memory.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "station test line %d failed: %s\n", __LINE__, #expr); \
@@ -1061,6 +1062,111 @@ static void managed_awdl_abi(void) {
     CHECK(word(20) && s->station_bound && !memcmp(s->join.bssid,ap,6));
 }
 
+typedef struct rearm_allocations {
+    uint64_t next_address;
+    unsigned allocated,released;
+} rearm_allocations;
+
+static int32_t rearm_allocate(void *context,uint32_t bytes,mt_data_block *block) {
+    rearm_allocations *allocator=context;
+    block->handle=calloc(1,bytes);
+    CHECK(block->handle);
+    block->virtual_address=block->handle;
+    block->address=allocator->next_address;
+    allocator->next_address+=((uint64_t)bytes+4095u)&~4095ULL;
+    ++allocator->allocated;
+    return MT_OK;
+}
+
+static void rearm_release(void *context,void *handle) {
+    rearm_allocations *allocator=context;
+    CHECK(handle);
+    free(handle);
+    ++allocator->released;
+}
+
+static int rearm_read(void *context,uint32_t offset,uint32_t *value) {
+    (void)context;(void)offset;(void)value;
+    CHECK(0); /* Rebinding is software-only after the old DMA fence. */
+    return MT_INVALID;
+}
+
+static int rearm_write(void *context,uint32_t offset,uint32_t value) {
+    (void)context;(void)offset;(void)value;
+    CHECK(0);
+    return MT_INVALID;
+}
+
+static uint64_t rearm_clock(void *context) {
+    (void)context;
+    CHECK(0);
+    return 0;
+}
+
+static void rearm_pause(void *context) {
+    (void)context;
+    CHECK(0);
+}
+
+static void managed_power_rearm(void) {
+    static mt_mcu_memory mcu;
+    static mt_data_memory data;
+    static mt_desc descriptors[MT_DESCRIPTOR_BYTES/sizeof(mt_desc)];
+    static uint32_t states[MT_DATA_TX_TOKENS],slots[MT_DATA_TX_ENTRIES];
+    const mt_pcie_io io={.context=&radio,.read=rearm_read,.write=rearm_write,.barrier=join_barrier,
+        .milliseconds=rearm_clock,.pause=rearm_pause};
+    rearm_allocations storage={0x10000u,0,0};
+    const mt_data_allocator allocator={&storage,rearm_allocate,rearm_release};
+    mt_data_allocation result={0};
+    mt_radio_session *s=&radio.session;
+    const uint8_t zero_key[48+MT_STATION_KEY_REQUEST_BYTES]={0};
+    memset(&radio,0,sizeof(radio));
+    memset(&runtime,0,sizeof(runtime));
+    memset(&chip,0,sizeof(chip));
+    memset(&tx,0,sizeof(tx));
+    CHECK(mt_mcu_memory_prepare(&mcu,&result,&allocator,&runtime,&io,descriptors,0x1000,MT_DESCRIPTOR_BYTES)==MT_OK);
+    CHECK(mt_data_memory_prepare(&data,&result,&allocator,&runtime,&tx,states,slots)==MT_OK);
+    CHECK(mt_raw_tx_activate(&tx)==MT_OK);
+    radio.runtime=s->runtime=chip.runtime=&runtime;
+    radio.chip=s->chip=&chip;
+    radio.managed_station=radio.start_attempted=1;
+    runtime.active=runtime.used=runtime.sealed=s->attempted=s->ready=chip.attempted=chip.published=1;
+    s->stage=12;
+    s->station_generation=11;
+    s->station_keys[MT_STATION_PAIRWISE].key[0]=5;
+    s->station_tx_pending=s->station_bound=s->station_context=1;
+    uint8_t *staged_key=mcu.banks[0].virtual_address;
+    memset(staged_key,0x5b,sizeof(zero_key));
+    runtime.mcu.key_slots[0]=1;runtime.mcu.key_slot_count=1;
+    states[0]=1;slots[0]=0;tx.inflight=1;
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_INVALID);
+    mt_runtime_disarm(&runtime);
+    s->stopped=1;s->ready=0;
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_INVALID && staged_key[0]==0x5b && states[0]==1);
+    chip.quiescent=1;
+    chip.stop_error=MT_FW_TIMEOUT;
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_INVALID && states[0]==1);
+    chip.stop_error=0;
+    radio.managed_station=0;
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_INVALID && s->station_generation==11);
+    radio.managed_station=1;
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_OK);
+    CHECK(runtime.prepared && runtime.data_prepared && tx.prepared && runtime.data_tx==&tx);
+    CHECK(runtime.command.descriptors==descriptors && runtime.data_rx.banks==data.banks &&
+        runtime.mcu_banks==mcu.banks && tx.pool==data.blocks[MT_DATA_TX_POOL_BLOCK].virtual_address);
+    CHECK(!runtime.active && !runtime.used && !runtime.sealed && !tx.active && !tx.inflight);
+    CHECK(!chip.attempted && !s->attempted && !s->ready && !s->channel.monitor && s->station_generation==12);
+    CHECK(!s->station_bound && !s->station_authorized && !s->station_tx_pending && !s->station_keys[0].key[0]);
+    CHECK(!memcmp(staged_key,zero_key,sizeof(zero_key)) && !runtime.mcu.key_slot_count);
+    CHECK(!states[0] && slots[0]==0xffffffffu && !runtime.command.queued && !runtime.data_rx.tail);
+    CHECK(storage.allocated==MT_MCU_BANK_COUNT+MT_DATA_BLOCKS && !storage.released);
+    request(MT_RADIO_ATTACH,NULL,0,MT_INVALID);
+    CHECK(mt_radio_station_rearm(&radio,&data)==MT_INVALID);
+    mt_data_memory_release(&data,&allocator);
+    mt_mcu_memory_release(&mcu,&allocator);
+    CHECK(storage.allocated==storage.released);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -1152,6 +1258,7 @@ int main(void) {
     protected_eapol();
     station_data();
     managed_awdl_abi();
+    managed_power_rearm();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

@@ -85,16 +85,27 @@ VOID MtCxEnableRadio(WDFDEVICE device)
     WdfSpinLockRelease(scan->lock);
 }
 
-VOID MtCxQuiesceTasks(WDFDEVICE device)
+static VOID MtCxStopRadio(WDFDEVICE device,BOOLEAN forget_port)
 {
     MT_CX_TASKS *scan = MtGetTasks(device);
     if (!scan || !scan->work) return;
     WdfSpinLockAcquire(scan->lock);
-    scan->radio_ready = scan->port_ready = FALSE;
+    scan->radio_ready = FALSE;
+    if (forget_port) scan->port_ready = FALSE;
     scan->cancelled = TRUE;
     WdfSpinLockRelease(scan->lock);
     WdfWorkItemFlush(scan->work);
     MtCxPacketsStop(device);
+}
+
+VOID MtCxSuspendRadio(WDFDEVICE device)
+{
+    MtCxStopRadio(device,FALSE);
+}
+
+VOID MtCxQuiesceTasks(WDFDEVICE device)
+{
+    MtCxStopRadio(device,TRUE);
 }
 
 static uint32_t le16(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8;}
