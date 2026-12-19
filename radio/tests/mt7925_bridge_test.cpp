@@ -22,6 +22,8 @@ struct Fake {
   bool station_context=false;Bytes last_address;
   int monitor_calls=0,reject_monitor_at=0;
   int station_starts=0;
+  int attaches=0,detaches=0,detach_pending=0;
+  bool managed=false,attached=false;
   bool parked=false;
   uint32_t address_width=20;
   std::vector<uint32_t> tx_channels;
@@ -31,6 +33,11 @@ struct Fake {
       if(!station_context || parked)throw std::runtime_error("unexpected station boot");
       ++station_starts;
       parked=true;
+    }
+    if(op==AttachStation) {
+      if(!managed || attached || !input.empty() || !parked)throw std::runtime_error("invalid attach");
+      ++attaches;
+      attached=true;
     }
     if(op==Address) {
       ++address_calls;
@@ -46,13 +53,19 @@ struct Fake {
     }
     if(op==AwdlMonitor) {
       ++monitor_calls;
-      const bool resume=station_starts || monitor_calls==2;
+      const bool resume=managed || station_starts || monitor_calls==2;
       const auto expected=awdl_monitor_request(resume);
       if(!station_context || own.empty() || monitor_calls>2 ||
           !std::equal(input.begin(),input.end(),expected.begin(),expected.end()))
         throw std::runtime_error("bad AWDL monitor request");
       if(reject_monitor_at==monitor_calls)put32(p,8,uint32_t(-1));
       else parked=!resume;
+    }
+    if(op==DetachStation) {
+      if(!managed || !attached || !input.empty())throw std::runtime_error("invalid detach");
+      ++detaches;
+      if(detach_pending-->0)put32(p,8,uint32_t(-3));
+      else {attached=false;parked=true;}
     }
     if(op==Channel) {
       if(forever || pending>0) {put32(p,8,uint32_t(-3));if(!needs_poll)--pending;}
@@ -113,6 +126,36 @@ void codec_tests(){
   rejects([&]{address_request(Bytes(6),true);},"station rejects zero AWDL identity");
   rejects([&]{address_request(Bytes(6));},"zero identity denied");
   rejects([&]{address_request(Bytes({1,2,3,4,5,6}));},"multicast identity denied");
+}
+void managed_station_tests(){
+  Fake driver;
+  driver.managed=driver.station_context=driver.parked=true;
+  driver.channel=149;
+  std::ostringstream events;
+  const auto running=[]{return false;};
+  const std::chrono::milliseconds budget{200};
+  Bridge bridge(driver,149,running,budget,true,nullptr,true,events,{},false,true,true);
+  rejects([&]{bridge.start(Bytes{1});},"managed attach has no firmware input");
+  check(!driver.attaches && !driver.station_starts,"invalid firmware input never reached the driver");
+  const auto attached=bridge.start({});
+  check(bridge.attached() && driver.attached && attached.primary==149 && !attached.ready &&
+        !driver.station_starts,"managed attach keeps the Windows station parked");
+  driver.address_pending=2;
+  command(bridge,RADIO_LINK_SET_ADDRESS,Bytes(address.begin(),address.end()));
+  check(!driver.parked && driver.address_calls==3 && driver.monitor_calls==1 &&
+        events.str()=="MT7925 AWDL monitor attached to Windows Wi-Fi\n","lease waits for the channel and AWDL address");
+  driver.detach_pending=1;
+  const auto detached=bridge.stop();
+  check(driver.detaches==2 && !bridge.attached() && !driver.attached && driver.parked &&
+        !detached.ready && !detached.stopped && detached.published,"detach releases only the monitor");
+
+  Fake mismatch;
+  mismatch.managed=mismatch.station_context=mismatch.parked=true;
+  mismatch.channel=44;
+  Bridge different(mismatch,149,running,budget,true,nullptr,true,events,{},false,true,true);
+  rejects([&]{different.start({});},"managed attach refuses a mismatched channel");
+  check(different.attached(),"failed channel validation retains lease for cleanup");
+  check(!different.stop().stopped && !mismatch.attached,"mismatched channel still detaches cleanly");
 }
 void station_tests(){
   const Bytes mac(address.begin(),address.end());
@@ -672,6 +715,7 @@ int main(){
     std::puts("codec");codec_tests();std::puts("bridge");bridge_tests();
     std::puts("station context");station_tests();
     std::puts("station first");station_first_tests();
+    std::puts("managed station");managed_station_tests();
     std::puts("selected router");router_tests();
     std::puts("hash");hash_tests();std::puts("pipe");pipe_tests();std::puts("stop");stop_tests();
     std::puts("capture");capture_tests();

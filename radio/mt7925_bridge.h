@@ -97,6 +97,8 @@ template<class Driver> class Bridge {
   bool station_context_;
   bool check_awdl_pause_;
   bool station_first_;
+  bool managed_station_;
+  bool attached_=false;
   std::ostream& events_;
   std::array<uint8_t,6> source_{}, bssid_{};
   bool identity_=false;
@@ -116,10 +118,25 @@ template<class Driver> class Bridge {
   bool fixed_geometry(const Reply& r) const {
     return r.primary==primary_ && r.center==primary_ && r.width==20;
   }
-  void station_prepared(const Reply& r) const {
+  static void station_parked(const Reply& r) {
     if(r.result || r.ready || !r.attempted || r.stopped || r.error || r.stop_error ||
-        !r.published || r.quiescent || r.stage!=12 || !fixed_geometry(r))
+        !r.published || r.quiescent || r.stage!=12)
       throw std::runtime_error("MT7925 station did not start with the monitor disabled");
+  }
+  void station_prepared(const Reply& r) const {
+    station_parked(r);
+    if(!fixed_geometry(r))throw std::runtime_error("station channel differs from the fixed AWDL channel");
+  }
+  Reply command_while_parked(uint32_t op,const Bytes& input) {
+    const auto deadline=std::chrono::steady_clock::now()+budget_;
+    for(;;){
+      if(stopping_())throw StopRequested();
+      const auto r=call(op,input);
+      if(!r.result)return r;
+      if(r.result!=-3 || r.error || r.stop_error || r.stopped || std::chrono::steady_clock::now()>=deadline)
+        throw std::runtime_error("radio operation failed with monitor parked: "+std::to_string(r.result));
+      backpressure_pause();
+    }
   }
   Reply retry(uint32_t op,const Bytes& input,int32_t pending) {
     const auto until=std::chrono::steady_clock::now()+budget_;
@@ -148,17 +165,21 @@ public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
          FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr,
-         Bytes router_ssid={},bool check_awdl_pause=false,bool station_first=false):
+         Bytes router_ssid={},bool check_awdl_pause=false,bool station_first=false,bool managed_station=false):
     driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),
-    check_awdl_pause_(check_awdl_pause),station_first_(station_first),events_(events),
+    check_awdl_pause_(check_awdl_pause),station_first_(station_first),managed_station_(managed_station),events_(events),
     stopping_(std::move(stopping)),budget_(budget),capture_(capture),router_(std::move(router_ssid)){
     if(station_context_ && !fixed_channel_)throw std::runtime_error("--station-context requires --fixed-channel");
     if(router_.enabled() && !station_context_)throw std::runtime_error("--check-router requires --station-context");
     if(check_awdl_pause_ && !station_context_)throw std::runtime_error("--check-awdl-pause requires --station-context");
     if(station_first_ && !station_context_)throw std::runtime_error("--station-first requires --station-context");
+    if(managed_station_ && (!station_first_ || router_.enabled() || check_awdl_pause_))
+      throw std::runtime_error("managed station requires an existing fixed channel without radio trial controls");
   }
   Reply start(const Bytes& request) {
-    auto r=call(station_first_?StartStation:Start,request);
+    if(managed_station_ && !request.empty())throw std::runtime_error("managed station already owns its firmware");
+    auto r=call(managed_station_ ? AttachStation : station_first_ ? StartStation : Start,request);
+    if(managed_station_ && !r.result)attached_=true;
     if(station_first_)station_prepared(r);
     else {
       healthy(r);
@@ -211,7 +232,22 @@ public:
     }
     return {found,primary_};
   }
-  Reply stop(){return call(Stop);}
+  bool attached() const noexcept {return attached_;}
+  Reply stop(){
+    if(!managed_station_)return call(Stop);
+    const auto deadline=std::chrono::steady_clock::now()+budget_;
+    for(;;){
+      const auto parked=call(DetachStation);
+      if(!parked.result) {
+        attached_=false;
+        station_parked(parked);
+        return parked;
+      }
+      if(parked.result!=-3 || std::chrono::steady_clock::now()>=deadline)
+        throw std::runtime_error("could not detach the AWDL monitor from the station");
+      backpressure_pause();
+    }
+  }
   // Only inspect after the receive worker has joined (serve guarantees this).
   const RxDiagnostics& rx_diagnostics() const noexcept {return rx_;}
   void report_router(std::ostream& out) const {router_.report(out);}
@@ -230,8 +266,8 @@ public:
       Reply reply;
       if(station_first_ && !identity_) {
         if(stopping_())throw StopRequested();
-        station_prepared(call(Address,request));
-        reply=call(AwdlMonitor,awdl_monitor_request(true));
+        station_prepared(command_while_parked(Address,request));
+        reply=command_while_parked(AwdlMonitor,awdl_monitor_request(true));
         healthy(reply);
         if(reply.result)throw std::runtime_error("MT7925 could not attach AWDL to the station");
       } else reply=retry(Address,request,-3);
@@ -239,7 +275,8 @@ public:
         if(!fixed_geometry(reply))
           throw std::runtime_error("station channel differs from the fixed AWDL channel");
         if(check_awdl_pause_ && !identity_)check_monitor_transition();
-        events_<<"MT7925 station context ready (unassociated)"<<std::endl;
+        events_<<(managed_station_ ? "MT7925 AWDL monitor attached to Windows Wi-Fi" :
+            "MT7925 station context ready (unassociated)")<<std::endl;
       }
       std::lock_guard lock(policy_);std::copy(p.begin(),p.end(),source_.begin());identity_=true;
       // Publish local identity only after the firmware command is acknowledged.

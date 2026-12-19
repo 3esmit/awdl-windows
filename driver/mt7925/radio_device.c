@@ -6,6 +6,32 @@ static uint32_t get32(const uint8_t *p) {
 static void put32(uint8_t *p,uint32_t n) {
     p[0]=(uint8_t)n;p[1]=(uint8_t)(n>>8);p[2]=(uint8_t)(n>>16);p[3]=(uint8_t)(n>>24);
 }
+static int address_equal(const uint8_t *a,const uint8_t *b,uint32_t size) {
+    for (uint32_t i=0;i<size;++i) if (a[i]!=b[i]) return 0;
+    return 1;
+}
+static int managed_awdl_frame(const uint8_t *frame,uint32_t bytes) {
+    static const uint8_t bssid[]={0,0x25,0,0xff,0x94,0x73};
+    static const uint8_t action[]={0x7f,0,0x17,0xf2,8};
+    static const uint8_t ipv6[]={0xaa,0xaa,3,0,0,0,0x86,0xdd};
+    uint32_t header;
+    if (bytes<24 || (frame[1]&0xc7u) || (frame[22]&15u) ||
+        !address_equal(frame+16,bssid,sizeof(bssid))) return 0;
+    if (frame[0]==0xd0u)
+        return bytes>=24+sizeof(action) && address_equal(frame+24,action,sizeof(action));
+    if (frame[0]!=8 && frame[0]!=0x88u) return 0;
+    header=frame[0]==0x88u ? 26u : 24u;
+    return bytes>=header+sizeof(ipv6) && address_equal(frame+header,ipv6,sizeof(ipv6));
+}
+static int managed_awdl_record(const mt_radio_session *s,const uint8_t *record,uint32_t size) {
+    uint32_t frame,size_without_fcs;
+    if (size<22) return 0;
+    frame=8u+((uint32_t)record[10]|(uint32_t)record[11]<<8);
+    if (size<frame+4u*s->fcs) return 0;
+    size_without_fcs=size-frame-4u*s->fcs;
+    return managed_awdl_frame(record+frame,size_without_fcs) &&
+        ((record[frame+4]&1u) || address_equal(record+frame+4,s->awdl_address,sizeof(s->awdl_address)));
+}
 int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     if (!d || !d->runtime || !d->chip) return MT_INVALID;
     if (!available) {
@@ -47,7 +73,8 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
     int result=MT_INVALID;
     if (length) *length=0;
     if (!d || !d->runtime || !d->chip || !out || !length || capacity<MT_RADIO_REPLY_BYTES ||
-        (size && !in) || op<MT_RADIO_START || op>MT_RADIO_START_STATION) return MT_INVALID;
+        (size && !in) || op<MT_RADIO_START ||
+        op>(d->managed_station ? MT_RADIO_DETACH : MT_RADIO_START_STATION)) return MT_INVALID;
     if (op==MT_RADIO_DIAGNOSTICS) {
         const mt_pcie_mcu *m=&d->runtime->mcu;
         if (size || capacity<MT_RADIO_DIAGNOSTIC_BYTES) return MT_INVALID;
@@ -125,6 +152,8 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         }
         *length=MT_RADIO_DIAGNOSTIC_BYTES;return MT_OK;
     }
+    if (d->managed_station && (op==MT_RADIO_START || op==MT_RADIO_START_STATION || op==MT_RADIO_STOP))
+        return MT_INVALID;
     if (op==MT_RADIO_START || op==MT_RADIO_START_STATION) {
         if (size<56 || size>40u+16u+2u*MT_FW_MAX_SIZE || get32(in)!=1 ||
             get32(in+4)!=size-40 || get32(in+36)) return MT_INVALID;
@@ -154,7 +183,7 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         result=mt_radio_channel(&d->session,get32(in+4),get32(in+8),get32(in+12));
     } else if (op==MT_RADIO_ADDRESS) {
         if (size!=12 || in[11]) return MT_INVALID;
-        if (get32(in)==1 && !in[10]) result=mt_radio_set_address(&d->session,in+4);
+        if (get32(in)==1 && !in[10] && !d->managed_station) result=mt_radio_set_address(&d->session,in+4);
         else if (get32(in)==2 && in[10]==1) result=mt_radio_set_address_with_station(&d->session,in+4);
         else return MT_INVALID;
     } else if (op==MT_RADIO_AWDL) {
@@ -162,15 +191,25 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         result=mt_radio_set_awdl_enabled(&d->session,get32(in+4));
     } else if (op==MT_RADIO_TX) {
         if (size<16 || size>16+MT_TX_PAYLOAD_MAX || get32(in)!=1 || get32(in+12)!=size-16) return MT_INVALID;
+        if (d->managed_station && (!managed_awdl_frame(in+16,size-16) ||
+            !address_equal(in+26,d->session.awdl_address,sizeof(d->session.awdl_address)))) return MT_INVALID;
         result=mt_radio_transmit(&d->session,in+16,size-16,get32(in+4),get32(in+8),&token);
     } else {
         if (size) return MT_INVALID;
         if (op==MT_RADIO_STATUS) result=MT_OK;
         if (op==MT_RADIO_STOP) result=mt_radio_device_close(d,1);
+        if (op==MT_RADIO_ATTACH && d->managed_station && d->session.ready && d->session.station_context &&
+            !d->session.channel.monitor) result=MT_OK;
+        if (op==MT_RADIO_DETACH && d->managed_station) result=mt_radio_detach_awdl(&d->session);
         if (op==MT_RADIO_POLL) {
             if (capacity<MT_RADIO_POLL_BYTES) return MT_INVALID;
             result=mt_radio_receive_record(&d->session,d->scratch,d->scratch_capacity,
                 out+MT_RADIO_REPLY_BYTES,capacity-MT_RADIO_REPLY_BYTES,&bytes);
+            if (d->managed_station && bytes &&
+                !managed_awdl_record(&d->session,out+MT_RADIO_REPLY_BYTES,bytes)) {
+                bytes=0;
+                result=MT_INVALID; /* A record was consumed, but belongs to neither AWDL delivery nor capture. */
+            }
         }
     }
     /* Avoid exposing an old token if submission failed after publication. */

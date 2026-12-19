@@ -15,19 +15,26 @@ inline void report_exception(std::ostream& errors,const char* prefix,std::except
 // The executable and offline model share the same explicit STOP consumer.
 template<class Session,class Driver>
 void finish_session(Session& session,Driver& driver,std::exception_ptr failure,
-                    bool capture,std::ostream& output,std::ostream& errors) {
+                    bool capture,std::ostream& output,std::ostream& errors,bool managed=false) {
   if(failure)report_exception(errors,"Radio operation failure: ",failure);
   std::exception_ptr stop_failure;
   try {
     auto end=session.stop();
-    errors<<"Radio STOP reply: result="<<end.result<<" error="<<end.error
+    errors<<(managed ? "Radio DETACH reply: result=" : "Radio STOP reply: result=")<<end.result<<" error="<<end.error
           <<" stop_error="<<end.stop_error<<" stopped="<<int(end.stopped)
           <<" quiescent="<<int(end.quiescent)<<" ready="<<int(end.ready)
           <<" stage="<<end.stage<<" attempted="<<int(end.attempted)
           <<" published="<<int(end.published)<<" inflight="<<end.inflight<<std::endl;
-    if(end.result || end.stop_error || !end.stopped || !end.quiescent || end.ready)
-      throw std::runtime_error("radio STOP did not confirm quiescence; retain logs and restore driver");
-    output<<"Radio STOP confirmed: stopped=1 quiescent=1 ready=0."<<std::endl;
+    if(managed) {
+      if(end.result || end.error || end.stop_error || end.stopped || end.quiescent || end.ready ||
+          !end.attempted || !end.published || end.stage!=12)
+        throw std::runtime_error("radio DETACH did not confirm a parked monitor with a live station");
+      output<<"Radio DETACH confirmed: monitor=off station=running."<<std::endl;
+    } else {
+      if(end.result || end.stop_error || !end.stopped || !end.quiescent || end.ready)
+        throw std::runtime_error("radio STOP did not confirm quiescence; retain logs and restore driver");
+      output<<"Radio STOP confirmed: stopped=1 quiescent=1 ready=0."<<std::endl;
+    }
   } catch(...) {
     stop_failure=std::current_exception();
     report_exception(errors,"Radio STOP failure: ",stop_failure);

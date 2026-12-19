@@ -9,6 +9,7 @@ param(
     [string] $DriverHash,
     [ValidateRange(60,600)][int] $Seconds = 300,
     [switch] $RestartAfterCleanStop,
+    [switch] $ManagedStation,
     [switch] $StationContext,
     [switch] $StationFirst,
     [switch] $CheckAwdlPause,
@@ -27,8 +28,18 @@ $digests = @{
     'WIFI_MT7925_PATCH_MCU_1_1_hdr.bin' = '8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1'
     'WIFI_RAM_CODE_MT7925_1_1.bin' = '23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120'
 }
+if ($ManagedStation) {
+    $digests.Remove('WIFI_MT7925_PATCH_MCU_1_1_hdr.bin')
+    $digests.Remove('WIFI_RAM_CODE_MT7925_1_1.bin')
+}
 
 function Assert-SessionInputs {
+    if ($ManagedStation) {
+        if ($Channel -eq '6' -or $Country -or $RestartAfterCleanStop -or $StationContext -or
+            $StationFirst -or $CheckAwdlPause -or $RouterSsid -or $Match5GHz) {
+            throw '-ManagedStation requires channel 44 or 149 and uses the installed station configuration.'
+        }
+    }
     if ($StationFirst -and (!$StationContext -or $Match5GHz)) {
         throw '-StationFirst requires -StationContext with a fixed channel.'
     }
@@ -42,11 +53,13 @@ function Assert-SessionInputs {
             throw 'Supply a network name with 1 to 32 UTF-8 bytes and no NUL.'
         }
     }
-    if (!$Bundle -or $Country -cnotmatch '\A[A-Za-z]{2}\z') {
+    if (!$Bundle -or (!$ManagedStation -and $Country -cnotmatch '\A[A-Za-z]{2}\z')) {
         throw 'Supply -Bundle and the two-letter -Country code where the card is operating.'
     }
-    $region = [Globalization.RegionInfo]::new($Country.ToUpperInvariant())
-    if ($region.TwoLetterISORegionName -ne $Country) { throw 'Invalid country code.' }
+    if (!$ManagedStation) {
+        $region = [Globalization.RegionInfo]::new($Country.ToUpperInvariant())
+        if ($region.TwoLetterISORegionName -ne $Country) { throw 'Invalid country code.' }
+    }
     foreach ($hash in $DriverHash,$RadioHash,$DaemonHash) {
         if ($hash -notmatch '\A[0-9a-f]{64}\z') { throw 'Supply SHA-256 values for the driver, radio and daemon.' }
     }
@@ -75,17 +88,20 @@ function Assert-BundleFiles($Folder) {
     }
 }
 
-function Get-DedicatedCard {
+function Get-SessionCard {
+    $expectedClass = if ($ManagedStation) { 'Net' } else { 'System' }
+    $service = if ($ManagedStation) { 'mt7925_wificx' } else { 'mt7925_bringup' }
     $devices = @(Get-PnpDevice -PresentOnly | Where-Object {
         $_.InstanceId -like 'PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00\*'
     })
-    if ($devices.Count -ne 1 -or $devices[0].Class -ne 'System' -or $devices[0].Status -ne 'OK') {
-        throw 'Expected one dedicated, healthy MT7925 with the supported subsystem and revision.'
+    if ($devices.Count -ne 1 -or $devices[0].Class -ne $expectedClass -or $devices[0].Status -ne 'OK') {
+        $role = if ($ManagedStation) { 'Windows-managed' } else { 'dedicated' }
+        throw "Expected one $role, healthy MT7925 with the supported subsystem and revision."
     }
     $id = $devices[0].InstanceId
     $binding = Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Service
-    $driver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='mt7925_bringup'"
-    if ($binding.Data -ne 'mt7925_bringup' -or !$driver.Started -or
+    $driver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='$service'"
+    if ($binding.Data -ne $service -or !$driver.Started -or
         (Get-FileHash -LiteralPath $driver.PathName -Algorithm SHA256).Hash -ne $DriverHash) {
         throw 'The installed driver must be running and match the trusted driver digest.'
     }
@@ -127,7 +143,15 @@ function Get-LastSession {
     return Get-LocalDirectory (Join-Path $root $entry)
 }
 
-function Assert-ConfirmedStop($Folder) {
+function Assert-ConfirmedStop($Folder, [bool] $MonitorOnly = $false) {
+    if ($MonitorOnly) {
+        $response = '^Radio DETACH reply: result=0 error=0 stop_error=0 stopped=0 quiescent=0 ready=0 stage=12 attempted=1 published=1 inflight=\d+$'
+        if (!(Select-String -LiteralPath "$Folder\radio.log" -Pattern '^Radio DETACH confirmed: monitor=off station=running\.$' -Quiet) -or
+            !(Select-String -LiteralPath "$Folder\radio.err" -Pattern $response -Quiet)) {
+            throw 'The driver did not confirm the AWDL monitor detached from Windows Wi-Fi.'
+        }
+        return
+    }
     $response = 'Radio STOP reply: result=0 error=0 stop_error=0 stopped=1 quiescent=1 ready=0 stage=12 attempted=1 published=1 inflight=0'
     if (!(Select-String -LiteralPath "$Folder\radio.log" -Pattern '^Radio STOP confirmed: stopped=1 quiescent=1 ready=0\.$' -Quiet) -or
         !(Select-String -LiteralPath "$Folder\radio.err" -Pattern $response -SimpleMatch -Quiet)) {
@@ -161,7 +185,7 @@ function Complete-Session($Folder, $Radio, $Daemon, $Device, $Finished) {
         } catch { $errors += "Process status unavailable: $_" }
     }
     if ($Radio) {
-        try { Assert-ConfirmedStop $Folder } catch { $errors += $_.Exception.Message }
+        try { Assert-ConfirmedStop $Folder ([bool]$ManagedStation) } catch { $errors += $_.Exception.Message }
     }
     if ($Daemon) {
         try {
@@ -223,7 +247,7 @@ function Start-TimedSession($Source, $Device) {
         foreach ($file in $digests.Keys) { [IO.File]::Copy("$Source\$file", "$folder\$file") }
         Assert-BundleFiles $folder
         Assert-RadioAvailable
-        if ((Get-DedicatedCard) -ne $Device) { throw 'The dedicated device changed.' }
+        if ((Get-SessionCard) -ne $Device) { throw 'The radio device changed.' }
         if ($RestartAfterCleanStop) { Assert-RestartAllowed (Get-LastSession) $Device }
         [IO.File]::WriteAllText("$root\current", $token)
         if ($RestartAfterCleanStop) {
@@ -231,11 +255,15 @@ function Start-TimedSession($Source, $Device) {
             if ($LASTEXITCODE -ne 0) { throw "Device restart returned $LASTEXITCODE." }
             Start-Sleep -Seconds 2
             Assert-RadioAvailable
-            if ((Get-DedicatedCard) -ne $Device) { throw 'The device changed after restart.' }
+            if ((Get-SessionCard) -ne $Device) { throw 'The device changed after restart.' }
         }
         $process = @{ WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true }
-        $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
-            '--channel',$Channel,'--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+        $argsRadio = @('--run','--channel',$Channel,'--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+        if ($ManagedStation) { $argsRadio += '--managed-station' }
+        else {
+            $argsRadio += @('--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
+                '--fixed-channel','--power-half-dbm','20')
+        }
         if ($StationContext) { $argsRadio += '--station-context' }
         if ($StationFirst) { $argsRadio += '--station-first' }
         if ($CheckAwdlPause) { $argsRadio += '--check-awdl-pause' }
@@ -286,9 +314,11 @@ function Start-TimedSession($Source, $Device) {
                     (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 station context ready \(unassociated\)$' -CaseSensitive -Quiet)
                 $stationBooted = !$StationFirst -or
                     (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 station booted with the AWDL monitor off$' -CaseSensitive -Quiet)
+                $attached = !$ManagedStation -or
+                    (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 AWDL monitor attached to Windows Wi-Fi$' -CaseSensitive -Quiet)
                 $pauseChecked = !$CheckAwdlPause -or
                     (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 AWDL monitor paused and resumed on the same station channel$' -CaseSensitive -Quiet)
-                if ($stationReady -and $stationBooted -and $pauseChecked) {
+                if ($stationReady -and $stationBooted -and $attached -and $pauseChecked) {
                     $readyIndex = Get-ReadyInterface
                 }
                 if ($readyIndex) {
@@ -322,7 +352,7 @@ if ($Action -eq 'Stop') {
 Assert-SessionInputs
 $source = Get-LocalDirectory $Bundle
 Assert-BundleFiles $source
-$card = Get-DedicatedCard
+$card = Get-SessionCard
 Assert-RadioAvailable
 if ($Action -eq 'Check') {
     if ($RestartAfterCleanStop) { Assert-RestartAllowed (Get-LastSession) $card }

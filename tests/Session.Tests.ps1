@@ -6,6 +6,8 @@ $tree = [Management.Automation.Language.Parser]::ParseFile(
 if ($errorsFound) { throw ($errorsFound -join ' ') }
 $stationSwitch = $tree.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'StationContext' }
 if ($stationSwitch.StaticType -ne [switch] -or $stationSwitch.DefaultValue) { throw 'Expected an opt-in -StationContext switch' }
+$managedSwitch = $tree.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'ManagedStation' }
+if ($managedSwitch.StaticType -ne [switch] -or $managedSwitch.DefaultValue) { throw 'Expected an opt-in -ManagedStation switch' }
 $parseChannel = [scriptblock]::Create($tree.ParamBlock.Extent.Text + "`n" + 'return $Channel')
 if ((& $parseChannel) -ne '6') { throw 'Expected default channel 6' }
 foreach ($number in 6,44,149) {
@@ -16,7 +18,7 @@ foreach ($invalid in '36','0','149 -v','-1') {
     catch [System.Management.Automation.ParameterBindingException] { continue }
     throw "Unexpected AWDL channel accepted: $invalid"
 }
-foreach ($name in 'Assert-SessionInputs','Get-DedicatedCard','Get-ReadyInterface',
+foreach ($name in 'Assert-SessionInputs','Get-SessionCard','Get-ReadyInterface',
         'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Get-RouterReport','Start-TimedSession') {
     $node = $tree.Find({param($part)
         $part -is [Management.Automation.Language.FunctionDefinitionAst] -and $part.Name -eq $name
@@ -45,6 +47,7 @@ function Get-SessionAdapters {
 function Get-NetIPAddress { $ipRows }
 
 $DriverHash = $RadioHash = $DaemonHash = $installedDigest = 'a'*64
+$ManagedStation = $false
 $Bundle = 'mock'
 $Country = 'br'
 Assert-SessionInputs
@@ -76,18 +79,36 @@ Assert-Rejected { Assert-SessionInputs } 'no NUL'
 $RouterSsid = $null
 $RadioHash = 'not-a-digest'
 Assert-Rejected { Assert-SessionInputs } 'SHA-256'
+$RadioHash = 'a'*64
+$ManagedStation = $true
+$StationContext = $false
+$Country = $null
+Assert-Rejected { Assert-SessionInputs } 'requires channel 44 or 149'
+$Channel = '149'
+Assert-SessionInputs
+$RestartAfterCleanStop = $true
+Assert-Rejected { Assert-SessionInputs } 'installed station configuration'
+$RestartAfterCleanStop = $false
+$ManagedStation = $false
 
 $device = 'PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00\test'
 $devices = [pscustomobject]@{ InstanceId=$device; Class='System'; Status='OK' }
 $bindingName = 'mt7925_bringup'
-if ((Get-DedicatedCard) -ne $device) { throw 'Lost the dedicated card' }
+if ((Get-SessionCard) -ne $device) { throw 'Lost the dedicated card' }
 $bindingName = 'other'
-Assert-Rejected { Get-DedicatedCard } 'trusted driver'
+Assert-Rejected { Get-SessionCard } 'trusted driver'
 $bindingName = 'mt7925_bringup'
 $installedDigest = 'b'*64
-Assert-Rejected { Get-DedicatedCard } 'trusted driver'
+Assert-Rejected { Get-SessionCard } 'trusted driver'
 $devices = @($devices,$devices)
-Assert-Rejected { Get-DedicatedCard } 'one dedicated'
+Assert-Rejected { Get-SessionCard } 'one dedicated'
+$ManagedStation = $true
+$devices = [pscustomobject]@{ InstanceId=$device; Class='Net'; Status='OK' }
+$installedDigest = $DriverHash
+Assert-Rejected { Get-SessionCard } 'trusted driver'
+$bindingName = 'mt7925_wificx'
+if ((Get-SessionCard) -ne $device) { throw 'Lost the managed Wi-Fi station' }
+$ManagedStation = $false
 
 $linkPresent = $true
 $adapterGuid = $linkGuid = [guid]::NewGuid()
@@ -114,6 +135,8 @@ function New-FakeProcess($Name) {
 $digests = @{ 'mock.dat' = 'unused' }
 $stdoutStop = 'Radio STOP confirmed: stopped=1 quiescent=1 ready=0.'
 $stderrStop = 'Radio STOP reply: result=0 error=0 stop_error=0 stopped=1 quiescent=1 ready=0 stage=12 attempted=1 published=1 inflight=0'
+$stdoutDetach = 'Radio DETACH confirmed: monitor=off station=running.'
+$stderrDetach = 'Radio DETACH reply: result=0 error=0 stop_error=0 stopped=0 quiescent=0 ready=0 stage=12 attempted=1 published=1 inflight=2'
 foreach ($case in 'complete','interrupted','radio-error','daemon-error','radio-timeout','daemon-timeout',
         'bad-stdout','bad-stderr','adapter-error') {
     $folder = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
@@ -153,7 +176,7 @@ foreach ($case in 'complete','interrupted','radio-error','daemon-error','radio-t
 # Exercise the startup loop with simulated helpers and real redirected log fixtures.
 function Assert-BundleFiles {}
 function Assert-RadioAvailable {}
-function Get-DedicatedCard { $device }
+function Get-SessionCard { $device }
 function Get-ReadyInterface { if ($case -ne 'no-interface') { 5 } }
 function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $RedirectStandardError,
         $WorkingDirectory, $WindowStyle, [switch]$PassThru) {
@@ -162,6 +185,10 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
         $run.Args = $ArgumentList
         if (($ArgumentList -ccontains '--check-router') -ne [bool]$RouterSsid) { throw 'Unexpected router flag' }
         if (($ArgumentList -ccontains '--match-5ghz') -ne $Match5GHz) { throw 'Unexpected router channel selection' }
+        if (($ArgumentList -ccontains '--managed-station') -ne $ManagedStation) { throw 'Unexpected managed mode' }
+        if ($ManagedStation -and ($ArgumentList -ccontains '--firmware' -or $ArgumentList -ccontains '--country')) {
+            throw 'Managed AWDL must use the existing firmware and regulatory configuration'
+        }
         if ($RouterSsid -and ($env:AWDL_ROUTER_SSID -cne $RouterSsid -or ($ArgumentList -join ' ').Contains($RouterSsid))) {
             throw 'Expected the test SSID in the radio environment only'
         }
@@ -172,8 +199,10 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
             $lines += "MT7925 router primary $beaconChannel"
             $lines += "MT7925 fixed channel $expectedChannel"
         }
-        [IO.File]::WriteAllLines($RedirectStandardOutput, ($lines + @('Local radio initialized', $stdoutStop)))
-        [IO.File]::WriteAllText($RedirectStandardError, "$stderrStop" + [Environment]::NewLine)
+        $finish = if ($ManagedStation) { $stdoutDetach } else { $stdoutStop }
+        $detail = if ($ManagedStation) { $stderrDetach } else { $stderrStop }
+        [IO.File]::WriteAllLines($RedirectStandardOutput, ($lines + @('Local radio initialized', $finish)))
+        [IO.File]::WriteAllText($RedirectStandardError, "$detail" + [Environment]::NewLine)
         return $run.Radio
     }
     if ($FilePath -ne "$WorkingDirectory\awdld.exe") { throw 'Unexpected executable' }
@@ -181,6 +210,7 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
     $run.DaemonArgs = $ArgumentList -join ' '
     $run.Daemon = New-FakeProcess 'daemon'
     $line = switch ($case) {
+        'managed' { 'MT7925 AWDL monitor attached to Windows Wi-Fi' }
         'station' { $marker }
         'station-first' { "$bootMarker" + [Environment]::NewLine + $marker }
         'station-first-missing' { $marker }
@@ -216,17 +246,19 @@ $profileResult = @($marker,'MT7925 router check matched beacons=25',
     'MT7925 router profile interval=100 dtim=2 dbm=-55 privacy=1 rsn=1 group=ccmp pairwise-ccmp=1 psk=1 sae=0 pmf-capable=1 pmf-required=1') -join [Environment]::NewLine
 $RestartAfterCleanStop = $false
 $Seconds = 60
+$Country = 'BR'
 $initialSsid = $env:AWDL_ROUTER_SSID
-foreach ($case in 'default','station','station-first','station-first-missing','pause','pause-missing','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface','router','unseen','absent-report','launch-error','match44','match149','match36','match-error') {
-    $Channel = switch ($case) { 'station149' { '149' } 'station44' { '44' } 'monitor44' { '44' } default { '6' } }
-    $StationContext = $case -notin 'default','monitor44'
+foreach ($case in 'default','managed','managed-missing','station','station-first','station-first-missing','pause','pause-missing','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface','router','unseen','absent-report','launch-error','match44','match149','match36','match-error') {
+    $ManagedStation = $case -in 'managed','managed-missing'
+    $Channel = switch ($case) { 'station149' { '149' } 'managed' { '149' } 'managed-missing' { '149' } 'station44' { '44' } 'monitor44' { '44' } default { '6' } }
+    $StationContext = $case -notin 'default','monitor44','managed','managed-missing'
     $StationFirst = $case -in 'station-first','station-first-missing'
     $CheckAwdlPause = $case -in 'pause','pause-missing'
     $Match5GHz = $case -like 'match*'
     $beaconChannel = switch ($case) { 'match44' { '44' } 'match149' { '149' } 'match36' { '36' } 'match-error' { '44' } }
     $expectedChannel = if ($case -in 'match44','match149') { $beaconChannel } else { $Channel }
     $RouterSsid = if ($Match5GHz -or $case -in 'router','unseen','absent-report','launch-error') { 'Home 5G "office" & test' }
-    $expected = $case -in 'default','station','station-first','pause','station44','station149','monitor44','delayed','router','unseen','absent-report','match44','match149','match36'
+    $expected = $case -in 'default','managed','station','station-first','pause','station44','station149','monitor44','delayed','router','unseen','absent-report','match44','match149','match36'
     $run = @{ Polls=0; Ready=$null; Station=$false }
     $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
     try {
@@ -262,7 +294,7 @@ foreach ($case in 'default','station','station-first','station-first-missing','p
             throw 'Missing negative result'
         }
         if (!$RouterSsid -and $run.Router) { throw 'Unexpected router output' }
-        if ($run.Args -cnotcontains '--fixed-channel' -or ($run.Args -ccontains '--station-context') -ne $StationContext -or
+        if (($run.Args -ccontains '--fixed-channel') -eq $ManagedStation -or ($run.Args -ccontains '--station-context') -ne $StationContext -or
             ($run.Args -ccontains '--station-first') -ne $StationFirst -or
             ($run.Args -ccontains '--check-awdl-pause') -ne $CheckAwdlPause) {
             throw "Wrong radio arguments in $case"
@@ -279,6 +311,10 @@ foreach ($case in 'default','station','station-first','station-first-missing','p
         if ($run.Station -ne ($StationContext -and $expected)) { throw "Incorrect station status in $case" }
         if (!$run.Radio.Waited -or !$run.Daemon.Waited -or [IO.File]::Exists("$($run.Folder)\stopped.ok") -ne $expected) {
             throw "Unexpected shutdown in $case"
+        }
+        if ($case -eq 'managed') {
+            Assert-ConfirmedStop $run.Folder $true
+            Assert-Rejected { Assert-RestartAllowed $run.Folder $device } 'complete STOP'
         }
     } finally {
         foreach ($folder in [IO.Directory]::GetDirectories($root)) {

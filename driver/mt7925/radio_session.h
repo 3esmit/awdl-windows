@@ -41,6 +41,7 @@ typedef struct mt_radio_session {
     uint32_t attempted, ready, stopped, stage, fcs;
     uint32_t station_context; /* Secondary DEV/BSS acknowledged, still unassociated. */
     uint32_t awdl_pending_address; /* Station first boot leaves the monitor without a client identity. */
+    uint8_t awdl_address[6];
     int32_t error, stop_error;
     mt_radio_rx_snapshot rx_snapshot[2];
     mt_txpower_result txpower;
@@ -88,6 +89,8 @@ MT_API int mt_radio_channel(mt_radio_session *,uint32_t,uint32_t,uint32_t);
  * channel. Caller drains transmit completions and retries on MT_PENDING.
  * A failed firmware transition goes through the normal hard-stop path. */
 MT_API int mt_radio_set_awdl_enabled(mt_radio_session *,uint32_t enabled);
+/* Release only the AWDL client identity and monitor context. */
+int mt_radio_detach_awdl(mt_radio_session *);
 /* Update OMAC0 through the fixed DEV_INFO_ACTIVE command. Wait for in-flight
  * TX to drain before changing source identity; no BSS/channel recreation.
  * Success is firmware command acknowledgement, not observed receiver ACK.

@@ -63,6 +63,14 @@ def main():
                 if trial.returncode != 1 or expected.encode() not in trial.stderr:
                     raise RuntimeError('router argument check failed: '+expected)
                 report['station_argument_checks'] += 1
+            report['managed_station_argument_checks'] = 0
+            for flags in (['--channel', '149'], ['--run', '--channel', '6'],
+                          ['--run', '--channel', '149', '--country', 'BR']):
+                cmd = [str(out/'winawdl_mt7925.exe'), '--managed-station', *flags]
+                trial = subprocess.run(cmd, cwd=temp, env=env, capture_output=True, text=True, timeout=5)
+                if trial.returncode != 1 or '--managed-station requires --run and channel 44 or 149' not in trial.stderr:
+                    raise RuntimeError('unsafe managed station arguments accepted')
+                report['managed_station_argument_checks'] += 1
             if args.mutations:
                 mutations = [
                     ('source-identity','mt7925_bridge.h','if(!identity_ || !std::equal(source_.begin(),source_.end(),input.begin()+26))','if(false)'),

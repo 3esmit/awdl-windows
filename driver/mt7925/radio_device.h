@@ -13,6 +13,8 @@
 #define MT_RADIO_DIAGNOSTICS 0x80cu
 #define MT_RADIO_AWDL 0x80du
 #define MT_RADIO_START_STATION 0x80eu
+#define MT_RADIO_ATTACH 0x80fu
+#define MT_RADIO_DETACH 0x810u
 #define MT_RADIO_DIAGNOSTIC_BYTES 2436u
 /* Diagnostics v12 preserves prior field offsets (header size/version change).
  * At 724 and748, six LE32 words:
@@ -41,7 +43,7 @@ typedef struct mt_radio_device {
     int (*read_platform)(void *,mt_platform *);
     int (*prepare_data)(void *);
     uint8_t *scratch;
-    uint32_t scratch_capacity, start_attempted;
+    uint32_t scratch_capacity, start_attempted, managed_station;
     mt_data_allocation allocation;
 } mt_radio_device;
 /* Fixed LE wire protocol, no pointers/padding exposed. Input/output may alias;
@@ -55,7 +57,9 @@ typedef struct mt_radio_device {
  * The v2 result covers both firmware contexts. STATUS/POLL/STOP: empty.
  * AWDL: version 1, enabled (0 or 1). The reply's ready bit refers to the
  * monitor. A pause keeps the station alive only while the owner holds the
- * device open. STOP, close, and power removal remain device-wide.
+ * device open. STOP, close, and power removal remain device-wide for the
+ * dedicated device. ATTACH and DETACH are empty and available only for
+ * the PnP-managed station. Neither operation changes the Wi-Fi station.
  * POLL returns at most one full radio-link RX record.
  * Caller serializes requests, cleanup and PnP; STATUS requires no MMIO.
  */

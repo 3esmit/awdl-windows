@@ -188,6 +188,14 @@ int mt_radio_set_awdl_enabled(mt_radio_session *s,uint32_t enabled) {
     if (!error && enabled && !s->rx_snapshot[0].phase) snapshot_rx(s,0);
     return s->channel.fault ? fail(s,error) : error;
 }
+int mt_radio_detach_awdl(mt_radio_session *s) {
+    int error=mt_radio_set_awdl_enabled(s,0);
+    if (!error) {
+        s->awdl_pending_address=1;
+        mt_secure_zero(s->awdl_address,sizeof(s->awdl_address));
+    }
+    return error;
+}
 static int interface_command(mt_mcu_runtime *r,uint32_t id,const uint8_t *request,uint32_t size) {
     /* The BASIC and RLM commands have the same ID. Each needs its own successful reply. */
     uint32_t status=0xffffffffu;
@@ -431,7 +439,10 @@ static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
         error=create_station(s);
         if (!error) s->station_context=1;
     }
-    if (!error) {s->awdl_pending_address=0;snapshot_rx(s,1);}
+    if (!error) {
+        for (i=0;i<6;++i) s->awdl_address[i]=mac[i];
+        s->awdl_pending_address=0;snapshot_rx(s,1);
+    }
     return error ? fail(s,error) : MT_OK;
 }
 int mt_radio_set_address(mt_radio_session *s,const uint8_t mac[6]) {

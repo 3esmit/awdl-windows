@@ -40,6 +40,19 @@ For example, to test the [unassociated station](hardware.md#station-context-expe
 
 The daemon advertises the selected channel in every availability slot. Discovery still requires overlap with the peer's schedule. This setup cannot join the router even if it uses the same channel. [Channel 149](hardware.md#channel-149-hardware-test) has been tested on hardware. Channel 44 has only been tested offline.
 
+## Attach to the managed station
+
+The experimental [WiFiCx package](build-driver.md#experimental-wificx-image) has an independent attachment mode for a lab machine that already has the signed experimental driver installed. Use the signed `mt7925_wificx.sys` digest in `DriverHash`. Use the same three user-mode files and their hashes from the bundle above. The driver already contains the firmware and country configuration.
+
+```powershell
+$session.Remove('Country')
+$session.DriverHash = '<SHA256 of the signed mt7925_wificx.sys>'
+.\tools\Session.ps1 -Action Check @session -ManagedStation -Channel 149
+.\tools\Session.ps1 -Action Start @session -ManagedStation -Channel 149
+```
+
+Use channel 44 or 149 to match the driver build. The controller will only attach on that channel and verifies the installed network-class driver and its signed file digest. `-Action Stop` releases the AWDL monitor and virtual interface while the Windows station keeps its current state. You can attach again without restarting the card. The experimental image still blocks ordinary Wi-Fi traffic. The managed driver and iPhone still need a live interoperability test.
+
 ## Check one router
 
 The station experiment accepts one visible network name of 1 to 32 UTF-8 bytes. Enter the exact SSID including spaces. It never asks for a password. Use the same verified bundle and station-capable driver as above. Choose one of the following commands per session.
