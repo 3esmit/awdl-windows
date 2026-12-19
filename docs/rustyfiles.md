@@ -22,7 +22,9 @@ $env:RF_INWINDOW_MENU = '1'
 & .\target\debug\rustyfiles.exe $inbox
 ```
 
-The Rust tests include an IPv6 loopback sender and receiver. The bridge tests mock process and adapter cleanup. In the local window check the file and folder menus. Without a usable AWDL interface the preview explains why a transfer cannot start. Leave this window unelevated.
+The Rust tests include an IPv6 loopback sender and receiver. The bridge tests mock process and adapter cleanup. Leave the window unelevated.
+
+Open **Settings → Context menu** and verify that **Show AirDrop commands (experimental)** starts off. Turn it on. With no usable AWDL interface, right-click the test file and then empty space in the folder. Both menus should still omit AirDrop. Opening a menu checks local interfaces in the background. It never starts a radio session or searches for phones.
 
 ## Lab hardware
 
@@ -48,7 +50,7 @@ The controller creates temporary inbound rules for UDP 5353 and TCP 8770 scoped 
 
 ## Transfer one file in each direction
 
-Unlock the iPhone, enable Wi-Fi and Bluetooth, and set AirDrop to **Everyone for 10 Minutes**. Use disposable files. The preview does not verify device names against Apple accounts.
+Keep **Show AirDrop commands (experimental)** on and reopen the menu after the link is ready. Allow a moment for the command to appear. Unlock the iPhone, enable Wi-Fi and Bluetooth, and set AirDrop to **Everyone for 10 Minutes**. Use disposable files. The preview does not verify device names against Apple accounts.
 
 - **Windows to iPhone** — Right-click the test file, choose **Send via AirDrop (preview)…**, select only the intended phone, click **Send file** and accept the offer on the phone. Check the file on the phone.
 - **iPhone to Windows** — Right-click empty space in a local NTFS folder and choose **Receive via AirDrop (preview)…**. Within 60 seconds open **Share → AirDrop** on a single photo, select **RustyFiles** and accept the expected offer in Windows. Verify the saved file. The preview supports one file per operation up to 512 MiB.
@@ -59,4 +61,4 @@ Let the controller expire or create an empty `stop` file in the bundle folder to
 
 Windows 11 Pro x64 build 26300, RustyFiles preview and the supported MT7925 were used for the manual tests. The iPhone 16 Pro Max on iOS 26.6 transferred both ways on the original daemon. The iPhone 17 Pro on iOS 26.1 reached the offer after the daemon used best-effort QoS on both direct and multicast data. A subsequent HEIC upload exposed a separate DVZip size limit in RustyFiles. The receiver accepted 128 KiB blocks after that fix. The phone also received the 25-byte text file from Windows.
 
-The hardware tests used local test signing and the RustyFiles session controller. The general-purpose installation and standalone session scripts in this repository have been checked offline and with read-only preflight on the installed card. Their live install, rollback and session lifecycle have not been verified on a fresh machine.
+The phone transfers used local test signing and the RustyFiles session controller. They preceded the new switch. We checked the switch and both menus with the bridge stopped. The full installation, session and recovery procedure has yet to be tested on a fresh machine.
