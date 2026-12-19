@@ -5,6 +5,7 @@
 #include "channel_control.h"
 #include "clc_power.h"
 #include "platform_acpi.h"
+#include "station_join.h"
 
 typedef struct mt_radio_config {
     uint8_t alpha2[2], reserved[2];
@@ -44,6 +45,8 @@ typedef struct mt_radio_session {
     mt_radio_survey_observer survey_observer;
     void *survey_context;
     uint32_t survey_skip;
+    mt_station_join join;
+    uint32_t station_bound, station_sequence, station_tx_pending, station_token, station_rx_skip;
 } mt_radio_session;
 /* Caller-owned zeroed, stable, nonpaged session. Serialized at passive level
  * with ALL runtime/chip/MCU access. Chip is the platform's lifecycle object,
@@ -98,7 +101,15 @@ MT_API int mt_radio_receive_record(mt_radio_session *,uint8_t *,uint32_t,
  * The station polls the same ring only when the monitor is off. */
 MT_API int mt_radio_survey_begin(mt_radio_session *,mt_radio_survey_observer,void *);
 MT_API int mt_radio_survey_end(mt_radio_session *);
-MT_API int mt_radio_survey_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
+/* Internal 5 GHz WPA2-PSK/CCMP connect path. The caller selects the BSS and
+ * owns retries, deadlines and cancellation. STEP succeeds only when the
+ * AP accepted association and firmware acknowledged the BSS/peer update.
+ * The controlled port is still closed at that point. */
+MT_API int mt_radio_station_begin(mt_radio_session *,const uint8_t bssid[6],const uint8_t *ssid,
+    uint32_t ssid_bytes,const uint8_t *beacon,uint32_t beacon_bytes);
+MT_API int mt_radio_station_step(mt_radio_session *);
+MT_API int mt_radio_station_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
+MT_API int mt_radio_station_cancel(mt_radio_session *);
 /* WCID fixed to initialized monitor BSS WCID19. Policy checked on every submit;
  * token acceptance is not an over-air ACK or peer receipt. */
 MT_API int mt_radio_transmit(mt_radio_session *,const uint8_t *,uint32_t,

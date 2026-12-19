@@ -8,6 +8,8 @@
 #define MT_TX_TOKEN_LIMIT 8192u
 #define MT_TXS_LIMIT 8u
 #define MT_TXS_BYTES 48u
+#define MT_STATION_OMAC 1u
+#define MT_STATION_PEER_WCID 1u
 typedef struct mt_tx_status_sample {
     uint32_t pid, fc, sequence, wcid, rate_table;
     uint8_t receiver[6], reserved[2];
@@ -55,6 +57,9 @@ MT_API int mt_tx_encode(const uint8_t *,uint32_t,uint64_t payload_address,
     uint8_t *,uint32_t capacity);
 MT_API int mt_raw_tx_submit(mt_raw_tx *,const uint8_t *,uint32_t,
     uint32_t wcid,uint32_t rate_table,uint32_t no_ack,uint32_t *token);
+/* Kernel station control only. Uses the station's peer WCID and OMAC
+ * for initial authentication and association management frames. */
+MT_API int mt_raw_tx_submit_station(mt_raw_tx *,const uint8_t *,uint32_t,uint32_t rate_table,uint32_t *token);
 /* Completion index must be read from this generation's data TX queue. The
  * platform read barrier precedes that read; this function also fences memory.
  * A token/payload is reusable only after BOTH DMA and TX-free notification.

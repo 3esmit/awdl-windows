@@ -214,7 +214,7 @@ static NTSTATUS MtCxCollect(MT_CX_SCAN *scan, MT_DEVICE *ctx)
         }
         ctx->writes_enabled = TRUE;
         for (unsigned i=0; i<16; ++i) {
-            error = mt_radio_survey_poll(&ctx->radio.session,ctx->radio_scratch,sizeof(ctx->radio_scratch),
+            error = mt_radio_station_poll(&ctx->radio.session,ctx->radio_scratch,sizeof(ctx->radio_scratch),
                                          scan->record,sizeof(scan->record));
             if (error && (error!=MT_INVALID || !ctx->radio.session.ready)) break;
         }

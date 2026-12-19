@@ -103,7 +103,7 @@ def main():
                                  for name in ('core.c', 'core.h', 'device.c', 'device.h', 'data_memory.h', 'mcu_memory.h',
                                                'firmware.c', 'firmware.h', 'pcie_mcu.c', 'pcie_mcu.h', 'nic_caps.c', 'nic_caps.h', 'tx_power.c', 'tx_power.h', 'mac_init.c', 'mac_init.h', 'clc_power.c', 'clc_power.h', 'efuse_type.c', 'efuse_type.h', 'regulatory.c', 'regulatory.h', 'channel_control.c', 'channel_control.h', 'raw_tx.c', 'raw_tx.h',
                                               'rx_ring.c', 'rx_ring.h', 'raw_rx.c', 'raw_rx.h', 'mcu_runtime.c', 'mcu_runtime.h',
-                                              'chip_control.c', 'chip_control.h', 'tx_init.c', 'tx_init.h', 'platform_acpi.c', 'platform_acpi.h', 'radio_session.c', 'radio_session.h', 'radio_device.c', 'radio_device.h', 'build_driver.py', 'diagnose.py')})
+                                              'chip_control.c', 'chip_control.h', 'tx_init.c', 'tx_init.h', 'platform_acpi.c', 'platform_acpi.h', 'station_join.c', 'station_join.h', 'radio_session.c', 'radio_session.h', 'radio_device.c', 'radio_device.h', 'build_driver.py', 'diagnose.py')})
     try:
         with tempfile.TemporaryDirectory(prefix='mt7925-wdk-') as temporary:
             folder = Path(temporary).resolve()
@@ -127,7 +127,7 @@ def main():
             objects = []
             include_flags = (['/external:W0', *['/external:I' + str(p) for p in includes]]
                              if args.compiler == 'msvc' else ['/imsvc' + str(p) for p in includes])
-            for source in ('core.c', 'firmware.c', 'pcie_mcu.c', 'nic_caps.c', 'tx_power.c', 'mac_init.c', 'clc_power.c', 'efuse_type.c', 'regulatory.c', 'channel_control.c', 'tx_init.c', 'platform_acpi.c', 'raw_tx.c', 'rx_ring.c', 'raw_rx.c', 'mcu_runtime.c', 'chip_control.c', 'radio_session.c', 'radio_device.c', 'device.c'):
+            for source in ('core.c', 'firmware.c', 'pcie_mcu.c', 'nic_caps.c', 'tx_power.c', 'mac_init.c', 'clc_power.c', 'efuse_type.c', 'regulatory.c', 'channel_control.c', 'tx_init.c', 'platform_acpi.c', 'raw_tx.c', 'rx_ring.c', 'raw_rx.c', 'mcu_runtime.c', 'chip_control.c', 'station_join.c', 'radio_session.c', 'radio_device.c', 'device.c'):
                 obj = folder / (source + '.obj')
                 run([clang, '/nologo', '/c', '/W4', '/WX', '/kernel', '/Zl', '/GS',
                     '/guard:cf', '/D_AMD64_', '/D_WIN64', '/D_WIN32_WINNT=0x0A00',

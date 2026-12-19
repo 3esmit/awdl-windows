@@ -404,6 +404,177 @@ static void fixed_scan(void) {
     CHECK(calls==2 && !radio.session.survey_observer && !runtime.active && !tx.active);
 }
 
+static const uint8_t ap[6]={2,0,0,0,0,0x42};
+static const uint8_t ap_ssid[]={'L','a','b'};
+static const uint8_t ap_beacon[]={
+    0,0,0,0,0,0,0,0, 100,0, 0x11,0,
+    0,3,'L','a','b', 1,3,0x8c,0x98,0xb0, 3,1,149, 5,4,0,2,0,0,
+    48,20,1,0, 0,15,172,4, 1,0,0,15,172,4, 1,0,0,15,172,2, 0,0
+};
+static mt_desc join_tx_desc[8],join_mcu_desc[4],join_rx_desc[4];
+static uint8_t join_tx_pool[4*MT_TX_SLOT_BYTES],join_mcu_pool[4*128],join_rx_pool[4*128];
+static uint8_t join_scratch[MT_DATA_RX_CAPACITY],join_rx[MT_DATA_RX_CAPACITY+22];
+static uint32_t join_states[4],join_slots[8],join_sent;
+
+static int join_mcu(void *ctx,uint32_t cmd,const uint8_t *p,uint32_t len,int wait,uint32_t *status) {
+    static const uint8_t bss[]={
+        1,0,0,0, 0,0,32,0, 1,1,1,255, 1,0,1,0, 1,1, 2,0,0,0,0,0x42,
+        18,0,100,0, 2,1,1,0, 3,0,0,1
+    };
+    static const uint8_t peer[]={
+        1,1,2,0, 1,1,0,0, 0,0,20,0, 2,0,1,0, 1,0, 0,0, 2,0,0,0,0,0x42,
+        3,0, 0x2b,0,8,0, 0,1,1,0
+    };
+    static const uint8_t remove[] ={1,1,2,0,1,1,0,0, 0x25,0,8,0,0,0,0,0,0x23,0,4,0};
+    uint8_t expected[sizeof bss];
+    CHECK(ctx==&radio && wait && status);
+    ++calls;
+    if (calls==1 || calls==4 || calls==6) {
+        CHECK(cmd==(MT_MCU_UNI|2u) && len==sizeof bss);
+        memcpy(expected,bss,sizeof bss);
+        if (calls==4) expected[16]=0;
+        if (calls==6) {
+            memset(expected+18,0,18);
+            expected[24]=expected[30]=18;
+        }
+        CHECK(!memcmp(expected,p,len));
+    } else if (calls==2 || calls==3) {
+        CHECK(cmd==(MT_MCU_UNI|3u) && len==sizeof peer && p[16]==1);
+        memcpy(expected,peer,sizeof peer);
+        if (calls==3) {expected[18]=0x59;expected[19]=1;expected[26]=1;}
+        CHECK(!memcmp(expected,p,len));
+    } else {
+        CHECK(calls==5 && cmd==(MT_MCU_UNI|3u) && len==sizeof remove && !memcmp(remove,p,len));
+    }
+    *status=calls==fail_at ? 1u : 0u;
+    return MT_OK;
+}
+
+static void join_barrier(void *ctx) {CHECK(ctx==&radio);}
+static int join_read(void *ctx,uint32_t offset,uint32_t *value) {
+    CHECK(ctx==&radio && offset==0xd430cu);
+    *value=tx.ring.head;
+    return MT_OK;
+}
+static int join_tx_push(void *ctx,uint32_t index) {
+    CHECK(ctx==&radio && index==tx.ring.head);
+    ++join_sent;
+    return MT_OK;
+}
+static int join_rx_push(void *ctx,uint32_t index) {
+    CHECK(ctx==&radio && index<4);
+    return MT_OK;
+}
+static void join_reset(void) {
+    const mt_tx_io io={&radio,join_barrier,join_tx_push};
+    reset();
+    memset(&tx,0,sizeof tx);
+    CHECK(mt_raw_tx_prepare(&tx,join_tx_desc,0x1000,8,join_tx_pool,0x2000,sizeof join_tx_pool,
+                            join_states,4,join_slots,&io)==MT_OK);
+    CHECK(mt_raw_tx_activate(&tx)==MT_OK);
+    CHECK(mt_rx_init(&runtime.rx,join_mcu_desc,0x10000,4,128,128)==MT_OK);
+    CHECK(mt_rx_init(&runtime.data_rx,join_rx_desc,0x10200,4,128,128)==MT_OK);
+    runtime.rx_pool=join_mcu_pool;runtime.data_rx_pool=join_rx_pool;
+    runtime.rx_io=runtime.data_rx_io=(mt_rx_io){&radio,join_barrier,join_rx_push};
+    runtime.hardware.context=&radio;runtime.hardware.barrier=join_barrier;runtime.hardware.read=join_read;
+    runtime.firmware.send=join_mcu;
+    radio.session.station_context=1;
+    radio.session.channel.primary=radio.session.channel.center=149;
+    join_sent=0;
+}
+static void join_rx_reply(uint8_t fc,uint16_t status,uint16_t aid,int wrong_ap) {
+    uint32_t index=runtime.data_rx.tail;
+    uint8_t *p=join_rx_pool+128u*index,*frame=p+32,*body=frame+24;
+    const unsigned bytes=62;
+    memset(p,0,bytes);
+    p[0]=bytes;p[3]=2u<<3;p[13]=149;
+    frame[0]=fc;
+    memcpy(frame+4,nic,6);memcpy(frame+10,ap,6);memcpy(frame+16,ap,6);
+    if (wrong_ap) {frame[15]^=1;frame[21]^=1;}
+    if (fc==0xb0) {
+        body[2]=2;body[4]=(uint8_t)status;body[5]=(uint8_t)(status>>8);
+    } else {
+        body[0]=0x11;body[2]=(uint8_t)status;body[3]=(uint8_t)(status>>8);
+        body[4]=(uint8_t)aid;body[5]=(uint8_t)(aid>>8);
+    }
+    join_rx_desc[index].ctrl=MT_DMA_DONE|MT_DMA_LAST0|(bytes<<16);
+}
+static void join_tx_release(uint32_t token) {
+    const uint8_t command[12]={12,0,1,0x30, 0,0,4,0, (uint8_t)token,0x80,0xff,0x3f};
+    CHECK(tx.states[token]!=0 && mt_raw_tx_free(&tx,command,sizeof command)==MT_OK);
+    CHECK(tx.states[token]==0);
+}
+static void station_association(void) {
+    mt_radio_session *s=&radio.session;
+    uint32_t size,tokens;
+    const uint8_t *sent;
+    join_reset();
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,ap_beacon,sizeof ap_beacon)==MT_OK);
+    CHECK(calls==2 && s->join.phase==MT_STATION_AUTH_READY && !s->station_bound);
+    join_rx_reply(0xb0,0,0,0);
+    CHECK(mt_radio_station_step(s)==MT_PENDING && join_sent==1 && s->join.phase==MT_STATION_AUTH_SENT);
+    sent=join_tx_pool+MT_TXWI_BYTES;
+    CHECK(sent[0]==0xb0 && !memcmp(sent+4,ap,6) && !memcmp(sent+10,nic,6));
+    CHECK(join_tx_pool[4]==MT_STATION_PEER_WCID && (join_tx_pool[7]&0x7e)==2);
+    CHECK(mt_radio_transmit(s,sent,30,18,0,&tokens)==MT_INVALID && join_sent==1);
+    CHECK(mt_radio_station_cancel(s)==MT_PENDING && calls==2);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_OK && size);
+    CHECK(s->join.phase==MT_STATION_AUTH_SENT && !s->station_rx_skip);
+    join_rx_reply(0xb0,0,0,1);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_OK && size);
+    CHECK(s->join.phase==MT_STATION_AUTH_SENT);
+    join_rx_reply(0xb0,0,0,0);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_PENDING && !size);
+    CHECK(s->join.phase==MT_STATION_ASSOC_READY);
+    CHECK(mt_radio_station_step(s)==MT_PENDING && join_sent==1);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_step(s)==MT_PENDING && join_sent==2 && s->join.phase==MT_STATION_ASSOC_SENT);
+    sent=join_tx_pool+MT_TX_SLOT_BYTES+MT_TXWI_BYTES;
+    CHECK(sent[0]==0 && sent[22]==16 && sent[24]==0x11);
+    CHECK(s->join.request_bytes==36 && !memcmp(s->join.request,sent+24,s->join.request_bytes));
+    join_rx_reply(0x10,0,0x0000,0);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_OK && size);
+    CHECK(s->join.phase==MT_STATION_ASSOC_SENT);
+    join_rx_reply(0x10,0,0xc159,0);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_PENDING && !size);
+    CHECK(s->join.phase==MT_STATION_ASSOCIATED && s->join.aid==0x159 && !s->station_bound);
+    CHECK(mt_radio_station_step(s)==MT_PENDING && calls==2);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_step(s)==MT_OK && s->station_bound && calls==4 && s->channel.monitor);
+    CHECK(mt_radio_station_step(s)==MT_OK && calls==4);
+    CHECK(mt_radio_station_cancel(s)==MT_OK && calls==6 && !s->station_bound && s->join.phase==MT_STATION_IDLE);
+    CHECK(s->channel.monitor && s->channel.primary==149 && runtime.active && tx.active);
+}
+
+static void rejected_station_association(void) {
+    mt_radio_session *s=&radio.session;
+    uint8_t beacon[sizeof ap_beacon];
+    uint32_t size;
+    join_reset();
+    memcpy(beacon,ap_beacon,sizeof beacon);
+    beacon[sizeof beacon-2]=0x40; /* Mandatory management protection. */
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,beacon,sizeof beacon)==MT_INVALID);
+    memcpy(beacon,ap_beacon,sizeof beacon);
+    beacon[sizeof beacon-15]=2; /* A non-CCMP group cipher. */
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,beacon,sizeof beacon)==MT_INVALID);
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,ap_beacon,sizeof ap_beacon-1)==MT_INVALID);
+    CHECK(!calls && !join_sent && s->join.phase==MT_STATION_IDLE);
+
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,ap_beacon,sizeof ap_beacon)==MT_OK);
+    CHECK(mt_radio_station_step(s)==MT_PENDING && join_sent==1);
+    s->channel.monitor=0;
+    join_rx_reply(0xb0,13,0,0);
+    CHECK(mt_radio_station_poll(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx)==MT_PENDING);
+    CHECK(s->join.phase==MT_STATION_REFUSED && s->join.status==13 && !s->station_bound);
+    CHECK(mt_radio_station_step(s)==MT_INVALID && join_sent==1);
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof join_scratch,join_rx,sizeof join_rx,&size)==MT_PENDING && !size);
+
+    join_reset();
+    fail_at=2;
+    CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,ap_beacon,sizeof ap_beacon)==MT_FW_PROTOCOL);
+    CHECK(!join_sent && !s->station_bound && !runtime.active && s->join.phase==MT_STATION_IDLE);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -488,6 +659,8 @@ int main(void) {
     awdl_switch(0, 0);
     parked_station();
     fixed_scan();
+    station_association();
+    rejected_station_association();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

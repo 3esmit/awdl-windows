@@ -11,8 +11,8 @@ static void put16(uint8_t *p,uint32_t v) {p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void put32(uint8_t *p,uint32_t v) {put16(p,v);put16(p+2,v>>16);}
 static int fail(mt_raw_tx *q,int error) {q->fault=error;q->active=0;return error;}
 static int live(const mt_raw_tx *q) {return q && q->prepared && q->active && !q->fault;}
-int mt_tx_encode(const uint8_t *frame,uint32_t size,uint64_t address,
-    uint32_t token,uint32_t wcid,uint32_t rate,uint32_t no_ack,uint8_t *out,uint32_t cap) {
+static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
+    uint32_t token,uint32_t wcid,uint32_t rate,uint32_t no_ack,uint8_t *out,uint32_t cap,int station) {
     uint32_t fc,type,sub,header=24,tid=0,multicast,i,seq;
     if (!frame || !out || size<24 || size>MT_TX_PAYLOAD_MAX || cap<MT_TXWI_BYTES ||
         !mt_dma_span32(address,size) || token>=MT_TX_TOKEN_LIMIT || wcid>=4096 ||
@@ -20,9 +20,16 @@ int mt_tx_encode(const uint8_t *frame,uint32_t size,uint64_t address,
     fc=get16(frame);type=(fc>>2)&3u;sub=(fc>>4)&15u;
     /* AWDL sends vendor action or plain/QoS data. Reject encrypted, fragmented,
      * null/control frames and unsupported header forms rather than guessing. */
-    if ((fc&0x4403u) || (get16(frame+22)&15u) ||
-        !((type==0 && sub==13) || (type==2 && (sub==0 || sub==8)))) return MT_INVALID;
-    if (type==0 && ((fc&0x8300u) || size<25)) return MT_INVALID;
+    if ((fc&0x4403u) || (get16(frame+22)&15u)) return MT_INVALID;
+    if (station) {
+        if ((fc!=0xb0u && fc!=0) || (frame[4]&1u) || (frame[10]&1u) ||
+            (fc==0xb0u && (size!=30 || get16(frame+24) || get16(frame+26)!=1 || get16(frame+28))) ||
+            (fc==0 && (size<32 || get16(frame+24)!=0x11u))) return MT_INVALID;
+        for (i=0;i<6;++i) if (frame[4+i]!=frame[16+i]) return MT_INVALID;
+    } else {
+        if (!((type==0 && sub==13) || (type==2 && (sub==0 || sub==8)))) return MT_INVALID;
+        if (type==0 && ((fc&0x8300u) || size<25)) return MT_INVALID;
+    }
     if (type==2) {
         if ((fc&0x300u)==0x300u) header+=6;
         if (sub==8) {
@@ -37,7 +44,7 @@ int mt_tx_encode(const uint8_t *frame,uint32_t size,uint64_t address,
     for (i=0;i<MT_TXWI_BYTES;++i) out[i]=0;
     /* CT format0: ordinary DATA uses WMM0 AC_BE (AC01); others retain ALTX0. */
     put32(out,((type==2u && sub==0u)?0x02000000u:0x20000000u)|(size+32u));
-    put32(out+4,0x80008000u|(header/2u)<<16|tid<<21|wcid);
+    put32(out+4,0x80008000u|(header/2u)<<16|tid<<21|wcid|(station ? MT_STATION_OMAC<<25 : 0));
     put32(out+8,type<<4|sub);
     put32(out+12,0x90007800u|seq<<16|multicast<<4|(no_ack||multicast?1u:0u));
     put32(out+20,1); /* submit may request bounded TXS; TX-free owns lifetime */
@@ -48,6 +55,10 @@ int mt_tx_encode(const uint8_t *frame,uint32_t size,uint64_t address,
     put16(out+32,token|0x8000u);
     put32(out+40,(uint32_t)address);put16(out+44,size|0x8000u);
     return MT_TXWI_BYTES;
+}
+int mt_tx_encode(const uint8_t *frame,uint32_t size,uint64_t address,
+    uint32_t token,uint32_t wcid,uint32_t rate,uint32_t no_ack,uint8_t *out,uint32_t cap) {
+    return encode(frame,size,address,token,wcid,rate,no_ack,out,cap,0);
 }
 int mt_raw_tx_prepare(mt_raw_tx *q,mt_desc *desc,uint64_t da,uint32_t count,
     uint8_t *pool,uint64_t pa,uint32_t bytes,uint32_t *states,uint32_t tokens,
@@ -76,8 +87,8 @@ int mt_raw_tx_activate(mt_raw_tx *q) {
     q->used=1;q->active=1;return MT_OK;
 }
 void mt_raw_tx_disarm(mt_raw_tx *q) {if (q) {q->active=0;q->used=1;}}
-int mt_raw_tx_submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
-    uint32_t wcid,uint32_t rate,uint32_t no_ack,uint32_t *token) {
+static int submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
+    uint32_t wcid,uint32_t rate,uint32_t no_ack,uint32_t *token,int station) {
     uint8_t header[MT_TXWI_BYTES],*buffer;
     uint32_t id,i,index=0,pid=0,nonzero=0;
     uint64_t address;
@@ -87,7 +98,7 @@ int mt_raw_tx_submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
     for (i=0;i<q->tokens;++i) if (!q->states[(q->cursor+i)%q->tokens]) break;
     if (i==q->tokens) return fail(q,MT_FW_PROTOCOL);
     id=(q->cursor+i)%q->tokens;address=q->pool_address+(uint64_t)id*MT_TX_SLOT_BYTES;
-    error=mt_tx_encode(frame,size,address+MT_TXWI_BYTES,id,wcid,rate,no_ack,header,sizeof(header));
+    error=encode(frame,size,address+MT_TXWI_BYTES,id,wcid,rate,no_ack,header,sizeof(header),station);
     if (error<0) return error;
     for (i=0;i<6;++i) nonzero|=frame[4+i];
     if (!no_ack && !(frame[4]&1u) && nonzero && q->txs.requests<MT_TXS_LIMIT) {
@@ -110,6 +121,13 @@ int mt_raw_tx_submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
     error=q->io.publish(q->io.context,q->ring.head);
     if (error) return fail(q,error); /* publication may already have reached DMA */
     *token=id;return MT_OK;
+}
+int mt_raw_tx_submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
+    uint32_t wcid,uint32_t rate,uint32_t no_ack,uint32_t *token) {
+    return submit(q,frame,size,wcid,rate,no_ack,token,0);
+}
+int mt_raw_tx_submit_station(mt_raw_tx *q,const uint8_t *frame,uint32_t size,uint32_t rate,uint32_t *token) {
+    return submit(q,frame,size,MT_STATION_PEER_WCID,rate,0,token,1);
 }
 static void count_txs(uint32_t *value) {if (*value!=0xffffffffu) ++*value;}
 void mt_raw_tx_txs(mt_raw_tx *q,const uint8_t *data,uint32_t size) {

@@ -44,6 +44,7 @@ int mt_radio_stop(mt_radio_session *s) {
     s->ready=0;s->station_context=0;s->awdl_pending_address=0;
     s->channel.monitor=0;s->channel.configured=0;
     s->survey_observer=0;s->survey_context=0;s->survey_skip=0;s->channel.surveying=0;
+    s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_tx_pending=0;s->station_rx_skip=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -197,23 +198,33 @@ static int update_device(mt_mcu_runtime *r,uint8_t index,const uint8_t mac[6]) {
     for (i=0;i<6;++i) request[10+i]=mac[i];
     return interface_command(r,1,request,sizeof(request));
 }
-static int create_station(mt_radio_session *s) {
-    /* Pinned mt7925_mac_link_bss_add and mt76_connac_mcu_uni_add_dev:
-     * the second non-MLO interface uses OMAC/BSS/WMM 1, link 0 and the
-     * next reserved WCID. MAC initialization already cleared all 20 slots. */
-    mt_mcu_runtime *r=s->runtime;
+static int station_bss(mt_radio_session *s,const mt_station_join *join,int associated) {
+    /* UNI_BSS_INFO_BASIC from the pinned MT7925 firmware interface. */
     uint8_t bss[36]={0};
-    uint8_t rlm[20]={1,0,0,0,2,0,16,0};
-    int error;
-    if (!s->nic.nss || s->nic.nss>2) return MT_INVALID;
-    error=update_device(r,1,s->nic.mac);
-    if (error) return error;
     bss[0]=1;bss[6]=32; /* BSS 1, BASIC TLV */
     bss[8]=1;bss[9]=1;bss[10]=1;bss[11]=255;
     bss[12]=1;bss[14]=1; /* CONNECTION_INFRA_STA = 0x00010001 */
     bss[16]=1;bss[17]=1; /* initial BSS state, WMM 1 */
     bss[24]=MT_MONITOR_WCID-1;bss[30]=MT_MONITOR_WCID-1;
-    error=interface_command(r,2,bss,sizeof(bss));
+    if (join) {
+        bss[16]=(uint8_t)!associated;
+        for (uint32_t i=0;i<6;++i) bss[18+i]=join->bssid[i];
+        bss[26]=(uint8_t)join->beacon_interval;bss[27]=(uint8_t)(join->beacon_interval>>8);
+        bss[28]=join->dtim;bss[29]=1; /* 802.11a */
+        bss[30]=MT_STATION_PEER_WCID;bss[32]=3; /* OFDM index */
+        bss[35]=1; /* Non-MLO BSS index. */
+    }
+    return interface_command(s->runtime,2,bss,sizeof(bss));
+}
+static int create_station(mt_radio_session *s) {
+    /* The second non-MLO interface uses OMAC/BSS/WMM 1 and the next
+     * reserved WCID. MAC initialization already cleared all 20 slots. */
+    mt_mcu_runtime *r=s->runtime;
+    uint8_t rlm[20]={1,0,0,0,2,0,16,0};
+    int error;
+    if (!s->nic.nss || s->nic.nss>2) return MT_INVALID;
+    error=update_device(r,MT_STATION_OMAC,s->nic.mac);
+    if (!error) error=station_bss(s,0,0);
     if (error) return error;
     /* mt7925_mcu_set_chctx sends UNI_BSS_INFO_RLM to the station. Use the
      * approved 20 MHz geometry of the live monitor without retuning it. */
@@ -222,6 +233,77 @@ static int create_station(mt_radio_session *s) {
     rlm[12]=rlm[13]=(uint8_t)s->nic.nss;
     rlm[16]=s->channel.primary<=14 ? 1 : 2;
     return interface_command(r,2,rlm,sizeof(rlm));
+}
+static int station_peer(mt_radio_session *s,int newly) {
+    /* STA_REC_BASIC and STA_REC_HDR_TRANS. Keep the firmware port in
+     * CONN_STATE_CONNECT and leave header translation off during the join. */
+    uint8_t request[36]={1,MT_STATION_PEER_WCID,2,0,1,MT_STATION_OMAC,0,0,
+        0,0,20,0,2,0,1,0,1,0,0,0,0,0,0,0,0,0,1,0,
+        0x2b,0,8,0,0,1,1,0};
+    request[18]=(uint8_t)s->join.aid;request[19]=(uint8_t)(s->join.aid>>8);
+    for (uint32_t i=0;i<6;++i) request[20+i]=s->join.bssid[i];
+    if (newly) request[26]|=2u;
+    return interface_command(s->runtime,3,request,sizeof(request));
+}
+static int station_peer_remove(mt_radio_session *s) {
+    static const uint8_t request[20]={1,MT_STATION_PEER_WCID,2,0,1,MT_STATION_OMAC,0,0,
+        0x25,0,8,0,0,0,0,0,0x23,0,4,0};
+    return interface_command(s->runtime,3,request,sizeof(request));
+}
+int mt_radio_station_begin(mt_radio_session *s,const uint8_t bssid[6],const uint8_t *ssid,
+    uint32_t ssid_bytes,const uint8_t *beacon,uint32_t beacon_bytes) {
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_context || !mt_channel_permits_station(&s->channel)) return MT_INVALID;
+    error=mt_station_join_prepare(&s->join,s->nic.mac,bssid,ssid,ssid_bytes,s->channel.primary,beacon,beacon_bytes);
+    if (error) return error;
+    error=station_bss(s,&s->join,0);
+    if (!error) error=station_peer(s,1);
+    return error ? fail(s,error) : MT_OK;
+}
+static int station_tx_busy(mt_radio_session *s) {
+    if (!s->station_tx_pending) return 0;
+    if (s->runtime->data_tx->states[s->station_token]) return 1;
+    s->station_tx_pending=0;
+    return 0;
+}
+int mt_radio_station_step(mt_radio_session *s) {
+    uint8_t frame[MT_STATION_REQUEST_BYTES];
+    uint32_t bytes,token,already_queued;
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_context || !mt_channel_permits_station(&s->channel) ||
+        s->join.phase==MT_STATION_IDLE || s->join.phase==MT_STATION_REFUSED) return MT_INVALID;
+    if (station_tx_busy(s)) return MT_PENDING;
+    if (s->join.phase==MT_STATION_ASSOCIATED) {
+        if (s->station_bound) return MT_OK;
+        error=station_peer(s,0);
+        if (!error) error=station_bss(s,&s->join,1);
+        if (error) return fail(s,error);
+        s->station_bound=1;
+        return MT_OK;
+    }
+    bytes=mt_station_join_request(&s->join,(uint16_t)s->station_sequence,frame,sizeof(frame));
+    if (!bytes) return MT_PENDING;
+    already_queued=mt_rx_pending_count(&s->runtime->data_rx);
+    error=mt_raw_tx_submit_station(s->runtime->data_tx,frame,bytes,s->join.rate_table,&token);
+    if (error) return s->runtime->data_tx->fault ? fail(s,error) : error;
+    s->station_sequence=(s->station_sequence+1u)&4095u;
+    s->station_tx_pending=1;s->station_token=token;
+    s->station_rx_skip=already_queued;
+    mt_station_join_sent(&s->join,frame,bytes);
+    return MT_PENDING;
+}
+int mt_radio_station_cancel(mt_radio_session *s) {
+    int error=live(s);
+    if (error) return error;
+    if (s->join.phase==MT_STATION_IDLE) return MT_OK;
+    if (station_tx_busy(s)) return MT_PENDING;
+    error=station_peer_remove(s);
+    if (!error) error=station_bss(s,0,0);
+    if (error) return fail(s,error);
+    s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_rx_skip=0;
+    return MT_OK;
 }
 static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     uint32_t i,any=0,different=0,permanent=0;
@@ -277,7 +359,7 @@ int mt_radio_survey_end(mt_radio_session *s) {
     return s->channel.fault ? fail(s,error) : error;
 }
 static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
-    uint8_t *out,uint32_t capacity,uint32_t *length,int survey) {
+    uint8_t *out,uint32_t capacity,uint32_t *length,int station) {
     uint32_t consumed,tail;
     int error;
     if (length) *length=0;
@@ -285,7 +367,8 @@ static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
         return MT_INVALID;
     error=mt_radio_service(s,16,&consumed);
     if (error && error!=MT_PENDING) return error;
-    if (survey ? (s->channel.monitor || !s->survey_observer) : !s->channel.monitor) return MT_PENDING;
+    if (station ? (s->channel.monitor || (!s->survey_observer && s->join.phase==MT_STATION_IDLE)) :
+        !s->channel.monitor) return MT_PENDING;
     tail=s->runtime->data_rx.tail;
     error=mt_runtime_station_receive(s->runtime,scratch,sc,s->fcs,
         s->station_context ? s->nic.nss : 0,out,capacity,length);
@@ -295,9 +378,16 @@ static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
         if (s->survey_skip) --s->survey_skip;
         else if (!error) s->survey_observer(s->survey_context,out,*length);
     }
+    if (tail!=s->runtime->data_rx.tail) {
+        if (s->station_rx_skip) --s->station_rx_skip;
+        else if (!error && mt_station_join_observe(&s->join,out,*length)) {
+            *length=0;
+            return MT_PENDING;
+        }
+    }
     return error;
 }
-int mt_radio_survey_poll(mt_radio_session *s,uint8_t *scratch,uint32_t sc,uint8_t *out,uint32_t capacity) {
+int mt_radio_station_poll(mt_radio_session *s,uint8_t *scratch,uint32_t sc,uint8_t *out,uint32_t capacity) {
     uint32_t length;
     return receive_record(s,scratch,sc,out,capacity,&length,1);
 }
