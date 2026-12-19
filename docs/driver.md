@@ -61,6 +61,12 @@ Create a local test-signed package from a reviewed unsigned build with the [lab 
 
 The tool signs the SYS first and generates the catalog from that file and the pinned INF. The output contains the three install files under `package`, a public certificate and a signing report with the signed SYS hash. It deletes the temporary personal signing key after use. The lab machine must explicitly trust the new certificate before installation. Check the trust of the original driver's catalog too, since the rollback procedure verifies it. [Windows driver test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages)
 
+Run the read-only preflight with the lab package and the signer thumbprint from its report. It checks the active Driver Store package and the lab package separately, before creating a recovery folder. The installer repeats this check in the elevated session.
+
+```powershell
+.\tools\Driver.ps1 -PackageKind Managed -Action Preflight -Package $package -SignerThumbprint $signer -SignTool $tools.SignTool
+```
+
 ```powershell
 .\tools\Driver.ps1 -PackageKind Managed -Action Install -Package $package -SignerThumbprint $signer @tools
 .\tools\Driver.ps1 -Action Check

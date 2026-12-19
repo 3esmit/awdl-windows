@@ -1,7 +1,7 @@
 # Explicit operations for one MT7925 card. See docs/driver.md first.
 [CmdletBinding()]
 param(
-    [ValidateSet('Check','Install','Restore')][string]$Action = 'Check',
+    [ValidateSet('Check','Preflight','Install','Restore')][string]$Action = 'Check',
     [ValidateSet('Dedicated','Managed')][string]$PackageKind = 'Dedicated',
     [string]$Package,
     [string]$SignerThumbprint,
@@ -61,6 +61,36 @@ function Wait-Ready($Id, $Driver, $Class, $Inf) {
     return $false
 }
 
+function Get-InstalledInf([string]$PublishedInf) {
+    if ($PublishedInf -notmatch '\Aoem[0-9]+\.inf\z') { throw 'Expected a published driver INF name.' }
+    if (!('AwdlWindows.DriverStore' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace AwdlWindows
+{
+    public static class DriverStore
+    {
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetupGetInfDriverStoreLocationW(
+            string inf, IntPtr platform, IntPtr locale, StringBuilder path, uint capacity, IntPtr requiredSize);
+    }
+}
+'@
+    }
+    # Use Windows' published INF mapping so two versions with the same
+    # original file name cannot be confused.
+    $buffer = [Text.StringBuilder]::new(260)
+    if (![AwdlWindows.DriverStore]::SetupGetInfDriverStoreLocationW($PublishedInf,[IntPtr]::Zero,
+        [IntPtr]::Zero,$buffer,[uint32]$buffer.Capacity,[IntPtr]::Zero)) {
+        throw "Windows could not locate the active package (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())."
+    }
+    $buffer.ToString()
+}
+
 function Get-StagedInf($TestPackage) {
     # Published INF names vary by machine. Never remove a package by name alone.
     $matchesFound = @(Get-ChildItem -Path "$env:SystemRoot\INF\oem*.inf" -File | Where-Object {
@@ -99,7 +129,7 @@ function Assert-Package($Folder, $Base, $Thumbprint, $ExpectedInf) {
         }
     }
     $signature = Get-AuthenticodeSignature -LiteralPath $catalog
-    if ($signature.Status -ne 'Valid') { throw 'Untrusted catalog.' }
+    if ($signature.Status -ne 'Valid') { throw "Untrusted catalog. $($signature.StatusMessage)" }
     if ($Thumbprint) {
         $binary = Get-AuthenticodeSignature -LiteralPath "$Folder\$Base.sys"
         if ($binary.Status -ne 'Valid' -or $binary.SignerCertificate.Thumbprint -ne $Thumbprint -or
@@ -111,16 +141,16 @@ function Assert-Package($Folder, $Base, $Thumbprint, $ExpectedInf) {
     }
 }
 
-function Assert-RecoveryPackage($Info, $TestPackage) {
+function Assert-RecoveryPackage($Info, $TestPackage, $Folder = "$backup\stock") {
     $allowed = ($Info.Driver -eq 'mtkwecx' -and $Info.Class -eq 'Net') -or
         ($TestPackage.Driver -eq 'mt7925_wificx' -and $Info.Driver -eq 'mt7925_bringup' -and $Info.Class -eq 'System')
     if (!$allowed) { throw 'Unexpected original driver in recovery data.' }
     if ($Info.Inf -notmatch '^oem[0-9]+\.inf$' -or
         (Get-FileHash -LiteralPath "$env:SystemRoot\INF\$($Info.Inf)").Hash -ne
-        (Get-FileHash -LiteralPath "$backup\stock\$($Info.Driver).inf").Hash) {
-        throw 'The exported driver does not match the original driver in the Windows driver store.'
+        (Get-FileHash -LiteralPath "$Folder\$($Info.Driver).inf").Hash) {
+        throw 'The recovery INF does not match the published original driver.'
     }
-    Assert-Package "$backup\stock" $Info.Driver $null
+    Assert-Package $Folder $Info.Driver $null
 }
 
 function Restore-Original($Info, $TestPackage) {
@@ -148,7 +178,7 @@ function Restore-Original($Info, $TestPackage) {
     Write-Output "Original driver $($Info.Driver) active. Keep or archive the recovery folder $backup."
 }
 
-function Install-Radio($Info, $TestPackage) {
+function Assert-InstallReady($Info, $TestPackage) {
     $source = Get-PackageProfile 'Dedicated'
     $stock = Test-Ready $Info $Info.Id 'mtkwecx' 'Net' $Info.Inf
     $dedicated = $TestPackage.Driver -eq 'mt7925_wificx' -and $Info.Inf -match '^oem[0-9]+\.inf$' -and
@@ -164,7 +194,24 @@ function Install-Radio($Info, $TestPackage) {
         throw 'Requires an existing driver test environment.'
     }
     if (Get-StagedInf $TestPackage) { throw 'Diagnostic package already staged.' }
-    Assert-Package $Package $TestPackage.Driver $SignerThumbprint $TestPackage.Digest
+    if (Test-Path -LiteralPath $backup) { throw 'The recovery folder already exists.' }
+    Assert-Idle $Info.Id
+    # Check both trust chains before creating a recovery folder or staging
+    # the new driver. The export is verified again before the actual swap.
+    $reasons = @()
+    try {
+        $original = Get-InstalledInf $Info.Inf
+        if ((Split-Path -Leaf $original) -ne "$($Info.Driver).inf") { throw 'Unexpected original INF name.' }
+        Assert-RecoveryPackage $Info $TestPackage (Split-Path -Parent $original)
+    } catch { $reasons += "Original driver cannot be verified for rollback. $($_.Exception.Message)" }
+    try {
+        Assert-Package $Package $TestPackage.Driver $SignerThumbprint $TestPackage.Digest
+    } catch { $reasons += "Test package cannot be verified. $($_.Exception.Message)" }
+    if ($reasons.Count) { throw ($reasons -join [Environment]::NewLine) }
+}
+
+function Install-Radio($Info, $TestPackage) {
+    Assert-InstallReady $Info $TestPackage
     # Never overwrite a backup, even after an interrupted install. Stage in an admin-owned directory.
     $null = New-Item -ItemType Directory -Path $backup
     $null = New-Item -ItemType Directory -Path "$backup\stock","$backup\candidate"
@@ -202,6 +249,14 @@ if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') 
 }
 $card = Get-Card
 if ($Action -eq 'Check') { $card | Select-Object Driver,Class,Inf,Problem; return }
+$testPackage = Get-PackageProfile $PackageKind
+$backup = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $testPackage.Recovery
+if ($Action -eq 'Preflight') {
+    $SignTool = Get-VerifiedTool $SignTool 'signtool.exe'
+    Assert-InstallReady $card $testPackage
+    Write-Output 'The original driver and candidate passed the read-only installation checks.'
+    return
+}
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run driver changes from an elevated PowerShell session.'
@@ -209,8 +264,6 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $SignTool = Get-VerifiedTool $SignTool 'signtool.exe'
 $DevCon = Get-VerifiedTool $DevCon 'devcon.exe'
 Assert-Idle $card.Id
-$testPackage = Get-PackageProfile $PackageKind
-$backup = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $testPackage.Recovery
 if ($Action -eq 'Install') {
     Install-Radio $card $testPackage
 } else {

@@ -58,6 +58,14 @@ function Get-PnpDeviceProperty($InstanceId,$KeyName) {
 function Get-Process($Name,$ErrorAction) { if ($active) { 'awdld' } }
 function Get-NetAdapter([switch]$IncludeHidden) {}
 function Get-CimInstance($ClassName,$Filter) { [pscustomobject]@{ Started=$true } }
+function Get-InstalledInf($PublishedInf) {
+    if ($PublishedInf -ne $originalInf) { throw 'Unexpected Driver Store lookup' }
+    "repository\$originalDriver.inf"
+}
+function Test-Path($LiteralPath) {
+    if ($LiteralPath -ne $backup) { throw 'Unexpected existence check' }
+    return [bool]$hasBackup
+}
 function Get-ChildItem($LiteralPath,$Path,[switch]$Force,[switch]$File) {
     if ($Path) {
         foreach ($inf in $staged) { [pscustomobject]@{ Name=$inf; FullName=$inf; Length=$testPackage.InfSize } }
@@ -72,12 +80,14 @@ function Get-FileHash($LiteralPath) {
 }
 function Get-AuthenticodeSignature($LiteralPath) {
     [pscustomobject]@{
-        Status = if ($unsigned) { 'NotSigned' } else { 'Valid' }
+        Status = if (($LiteralPath -like 'repository\*' -and $untrustedOriginal) -or
+            ($LiteralPath -like 'package\*' -and $unsigned)) { 'UnknownError' } else { 'Valid' }
+        StatusMessage = 'Simulated test catalog trust result.'
         SignerCertificate = [pscustomobject]@{ Thumbprint=$SignerThumbprint }
     }
 }
 function Get-ItemProperty($Path) { [pscustomobject]@{ SystemStartOptions='TESTSIGNING' } }
-function New-Item($ItemType,$Path) {}
+function New-Item($ItemType,$Path) { $script:createdDirectories++ }
 function Copy-Item($LiteralPath,$Destination) {}
 function Set-Content($LiteralPath,$Value,$Encoding) { $events.Add('save') }
 function Start-Sleep($Milliseconds) { throw 'No device waits are allowed in this test.' }
@@ -129,6 +139,7 @@ $targets = @($id,"$subsystem&REV_01\other")
 Expect-Failure { Get-Card } 'Expected one'
 $targets = @($id)
 $card = Get-Card
+$createdDirectories = 0
 if (!(Test-Ready $card $id 'mtkwecx' 'Net' 'oem42.inf')) { throw 'Stock lookup failed' }
 $active = $true
 Expect-Failure { Restore-Original $card $testPackage } 'Stop the radio'
@@ -139,6 +150,15 @@ Expect-Failure { Restore-Original $card $testPackage } 'Multiple matching'
 $staged = @('oem90.inf')
 Expect-Failure { Install-Radio $card $testPackage } 'already staged'
 $staged = @()
+$hasBackup = $true
+Expect-Failure { Assert-InstallReady $card $testPackage } 'recovery folder already exists'
+$hasBackup = $false
+$untrustedOriginal = $true
+$unsigned = $true
+Expect-Failure { Assert-InstallReady $card $testPackage } '(?s)Original driver cannot be verified.*Test package cannot be verified'
+$unsigned = $false
+Expect-Failure { Install-Radio $card $testPackage } 'Original driver cannot be verified for rollback'
+$untrustedOriginal = $false
 $unsigned = $true
 Expect-Failure { Install-Radio $card $testPackage } 'Untrusted catalog'
 $unsigned = $false
@@ -146,12 +166,12 @@ Expect-Failure { Assert-Package $Package 'mt7925_bringup' ('B' * 40) } 'Unexpect
 $mismatch = 'package\mt7925_bringup.inf'
 Expect-Failure { Install-Radio $card $testPackage } 'Unexpected diagnostic INF'
 $mismatch = 'backup\stock\mtkwecx.inf'
-Expect-Failure { Restore-Original $card $testPackage } 'exported driver'
+Expect-Failure { Restore-Original $card $testPackage } 'recovery INF does not match'
 $mismatch = $null
 $invalidFile = 'package\mt7925_bringup.sys'
 Expect-Failure { Install-Radio $card $testPackage } 'Catalog mismatch'
 $invalidFile = $null
-if ($events.Count) { throw 'A rejected request changed state' }
+if ($events.Count -or $createdDirectories) { throw 'A rejected request changed state' }
 
 $installFails = $true
 Expect-Failure { Install-Radio $card $testPackage } 'Original driver restored'
@@ -175,6 +195,11 @@ $mismatch = "$env:SystemRoot\INF\$liveInf"
 Expect-Failure { Install-Radio $card $testPackage } 'approved working'
 $mismatch = $null
 if ($events.Count) { throw 'Unexpected mutation for an unrecognized dedicated package' }
+$previousDirectories = $createdDirectories
+$untrustedOriginal = $true
+Expect-Failure { Install-Radio $card $testPackage } 'Original driver cannot be verified for rollback'
+$untrustedOriginal = $false
+if ($events.Count -or $createdDirectories -ne $previousDirectories) { throw 'An untrusted dedicated driver created recovery state' }
 $installFails = $true
 Expect-Failure { Install-Radio $card $testPackage } 'Original driver restored'
 if (($events -join ',') -ne '/export-driver,save,/add-driver,/delete-driver') { throw 'Managed trial did not restore the dedicated package' }
@@ -192,4 +217,4 @@ $null = Restore-Original $card $testPackage
 if (($events -join ',') -ne '/export-driver,save,/add-driver,update,/delete-driver,update' -or !$reboundOriginal) {
     throw 'Managed trial did not rebind the original dedicated package'
 }
-Write-Output 'Mock driver lifecycle tests passed.'
+Write-Output 'Mock driver preflight and lifecycle tests passed.'
