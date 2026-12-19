@@ -26,8 +26,11 @@ static int scan_band(const uint8_t *p,uint32_t size,uint32_t channel,int *includ
             if (bytes!=4 || band) return 0;
             band=le32(p);
         } else if (type==MT_SCAN_CHANNELS) {
-            if (channels || !bytes || bytes%4) return 0;
+            if (channels || bytes%4) return 0;
             channels=1;
+            /* An empty list means all channels in this band. The managed
+             * station only supports its configured channel. */
+            hit=bytes==0;
             for (uint32_t i=0;i<bytes;i+=4) if (le32(p+i)==channel) hit=1;
         } else return 0;
         p+=bytes;size-=bytes;
@@ -85,9 +88,12 @@ enum mt_scan_result mt_scan_parse(mt_scan_filter *out,uint32_t channel,const uin
         p+=bytes;size-=bytes;
     }
     if (size || !mode || !dwell) return MT_SCAN_MALFORMED;
-    if (unsupported || (seen_bands && !included) || passive_ms>500 ||
-        (max_ms && passive_ms>max_ms)) return MT_SCAN_UNSUPPORTED;
-    filter.dwell_ms=passive_ms ? passive_ms : max_ms && max_ms<250 ? max_ms : 250;
+    if (unsupported || (seen_bands && !included)) return MT_SCAN_UNSUPPORTED;
+    /* WiFiCx supplies an upper dwell hint. Keep the receive filter open
+     * only as long as both the driver and Windows allow. */
+    filter.dwell_ms=passive_ms ? passive_ms : 250;
+    if (filter.dwell_ms>500) filter.dwell_ms=500;
+    if (max_ms && filter.dwell_ms>max_ms) filter.dwell_ms=max_ms;
     *out=filter;
     return MT_SCAN_OK;
 }

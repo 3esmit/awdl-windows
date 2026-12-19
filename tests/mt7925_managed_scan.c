@@ -34,7 +34,7 @@ static void request_test(void) {
     CHECK(mt_scan_parse(&filter,149,buffer,sizeof request)==MT_SCAN_UNSUPPORTED);
     memcpy(buffer,request,sizeof request);
     buffer[26]=50;
-    CHECK(mt_scan_parse(&filter,149,buffer,sizeof request)==MT_SCAN_UNSUPPORTED);
+    CHECK(mt_scan_parse(&filter,149,buffer,sizeof request)==MT_SCAN_OK && filter.dwell_ms==50);
     buffer[26]=250;buffer[16]=13;
     CHECK(mt_scan_parse(&filter,149,buffer,sizeof request)==MT_SCAN_MALFORMED);
     memcpy(buffer,request,sizeof request);
@@ -43,6 +43,36 @@ static void request_test(void) {
     CHECK(filter.directed && filter.bssid[5]==7);
     buffer[sizeof request+4]=1;
     CHECK(mt_scan_parse(&filter,149,buffer,sizeof buffer)==MT_SCAN_MALFORMED);
+}
+
+static void bounded_dwell_scan(void) {
+    uint8_t buffer[sizeof request];
+    memcpy(buffer,request,sizeof request);
+    buffer[22]=0xb0;buffer[23]=4; /* 1200 ms passive dwell hint. */
+    buffer[26]=0xd4;buffer[27]=0x30; /* 12500 ms maximum from the host. */
+    mt_scan_filter filter;
+    CHECK(mt_scan_parse(&filter,149,buffer,sizeof buffer)==MT_SCAN_OK && filter.dwell_ms==500);
+    buffer[26]=0xc2;buffer[27]=1; /* 450 ms maximum from the host. */
+    CHECK(mt_scan_parse(&filter,149,buffer,sizeof buffer)==MT_SCAN_OK && filter.dwell_ms==450);
+    buffer[22]=0;buffer[23]=0;buffer[26]=0;buffer[27]=0;
+    CHECK(mt_scan_parse(&filter,149,buffer,sizeof buffer)==MT_SCAN_OK && filter.dwell_ms==250);
+}
+
+static void wildcard_channel_scan(void) {
+    static const uint8_t request_all[] = {
+        6,0,10,0, 1,3,0,0,0,1,0,0,0,0,
+        7,0,12,0, 10,0,0,0,100,0,0,0,250,0,0,0,
+        0x2c,0,12,0, 0x39,0,4,0, 2,0,0,0, 0x41,0,0,0,
+    };
+    mt_scan_filter filter;
+    CHECK(mt_scan_parse(&filter,149,request_all,sizeof request_all)==MT_SCAN_OK);
+    CHECK(filter.channel==149 && filter.dwell_ms==100);
+    CHECK(mt_scan_parse(&filter,44,request_all,sizeof request_all)==MT_SCAN_OK);
+    CHECK(filter.channel==44);
+    uint8_t other_band[sizeof request_all];
+    memcpy(other_band,request_all,sizeof request_all);
+    other_band[38]=1;
+    CHECK(mt_scan_parse(&filter,149,other_band,sizeof other_band)==MT_SCAN_UNSUPPORTED);
 }
 
 static unsigned beacon(uint8_t *rxd,uint8_t peer,uint8_t rcpi,uint8_t channel,uint8_t fcs) {
@@ -138,6 +168,8 @@ static void stale_descriptors(void) {
 
 int main(void) {
     request_test();
+    wildcard_channel_scan();
+    bounded_dwell_scan();
     receive_test();
     stale_descriptors();
     return 0;
