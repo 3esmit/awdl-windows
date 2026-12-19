@@ -3,6 +3,7 @@
 
 NTSTATUS MtCxPacketsInitialize(WDFDEVICE);
 NTSTATUS MtCxPacketsBindAdapter(WDFDEVICE,NETADAPTER);
+VOID MtCxPacketsAdapterReady(WDFDEVICE,NETADAPTER);
 VOID MtCxPacketsArm(WDFDEVICE,mt_radio_session *);
 VOID MtCxPacketsPrepareAssociation(WDFDEVICE);
 VOID MtCxPacketsAssociated(WDFDEVICE);

@@ -376,6 +376,7 @@ NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
 #ifdef MT7925_WIFICX
     ctx->awdl_owner=NULL;
+    ctx->station_observer=NULL;ctx->station_lease_until=0;
 #endif
     mt_runtime_disarm(&ctx->runtime);
     if (!ctx->removed && ctx->chip.published && !ctx->chip.quiescent) {
@@ -399,6 +400,7 @@ VOID MtSurpriseRemoval(WDFDEVICE device) {
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
 #ifdef MT7925_WIFICX
     ctx->awdl_owner=NULL;
+    ctx->station_observer=NULL;ctx->station_lease_until=0;ctx->station_luid=0;
 #endif
     mt_runtime_disarm(&ctx->runtime);
     (void)mt_radio_device_close(&ctx->radio, 0);
@@ -452,6 +454,86 @@ static int MtPrepareData(void *context) {
         &ctx->runtime,&ctx->data_tx,ctx->tx_states,ctx->tx_slots);
 }
 #ifdef MT7925_WIFICX
+C_ASSERT(sizeof(mt_station_status)==24);
+C_ASSERT(sizeof(mt_station_observation)==64);
+
+static VOID MtRevokeStationAuthorization(MT_DEVICE *ctx) {
+    mt_radio_session *radio=&ctx->radio.session;
+    if (ctx->powered && !ctx->removed && !ctx->failed && radio->station_authorized) {
+        ctx->writes_enabled=TRUE;
+        (void)mt_radio_station_set_authorized(radio,radio->station_generation,0);
+        ctx->writes_enabled=FALSE;
+        if (ctx->chip.published && !ctx->chip.quiescent && radio->stop_error) ctx->failed=TRUE;
+    }
+    ctx->station_lease_until=0;
+}
+
+void MtExpireStationAuthorization(MT_DEVICE *ctx) {
+    if (ctx->station_lease_until && KeQueryInterruptTime()>=ctx->station_lease_until)
+        MtRevokeStationAuthorization(ctx);
+}
+
+static mt_station_status MtStationStatus(const MT_DEVICE *ctx) {
+    const mt_radio_session *radio=&ctx->radio.session;
+    mt_station_status state={MT_STATION_OBSERVATION_VERSION,0,ctx->station_luid,0};
+    if (radio->station_bound && radio->join.phase==MT_STATION_ASSOCIATED &&
+        radio->station_keys[MT_STATION_PAIRWISE].installed && radio->station_keys[MT_STATION_GROUP].installed) {
+        state.generation=radio->station_generation;
+        if (radio->station_authorized) state.flags=MT_STATION_AUTHORIZED;
+    }
+    return state;
+}
+
+static VOID MtStationObservation(MT_DEVICE *ctx,WDFREQUEST request,WDFFILEOBJECT file,
+    ULONG code,size_t input_length,size_t output_length) {
+    NTSTATUS status=STATUS_INVALID_PARAMETER;
+    mt_radio_session *radio=&ctx->radio.session;
+    if (!file || file==ctx->awdl_owner) {
+        WdfRequestComplete(request,STATUS_ACCESS_DENIED);return;
+    }
+    if (!ctx->powered || ctx->removed || ctx->failed || !radio->ready || !ctx->station_luid) {
+        WdfRequestComplete(request,STATUS_DEVICE_NOT_READY);return;
+    }
+    const mt_station_status state=MtStationStatus(ctx);
+    if (code==IOCTL_MT_STATION_QUERY) {
+        mt_station_status *out;
+        if (!input_length && output_length==sizeof(*out)) {
+            status=WdfRequestRetrieveOutputBuffer(request,sizeof(*out),(PVOID *)&out,NULL);
+            if (NT_SUCCESS(status)) {
+                *out=state;
+                WdfRequestCompleteWithInformation(request,STATUS_SUCCESS,sizeof(*out));return;
+            }
+        }
+    } else if (ctx->station_observer && ctx->station_observer!=file) {
+        status=STATUS_DEVICE_BUSY;
+    } else if (!input_length && !output_length) {
+        if (ctx->station_observer==file) {
+            MtRevokeStationAuthorization(ctx);
+            ctx->station_observer=NULL;
+        }
+        status=STATUS_SUCCESS;
+    } else if (input_length==sizeof(mt_station_observation) && !output_length) {
+        const mt_station_observation *observation;
+        status=WdfRequestRetrieveInputBuffer(request,sizeof(*observation),(PVOID *)&observation,NULL);
+        if (NT_SUCCESS(status)) {
+            if (mt_station_observation_matches(&state,observation,radio->join.bssid,
+                    radio->join.ssid,radio->join.ssid_bytes)) {
+                int result;
+                ctx->writes_enabled=TRUE;
+                result=mt_radio_station_set_authorized(radio,state.generation,1);
+                ctx->writes_enabled=FALSE;
+                if (result==MT_OK) {
+                    ctx->station_observer=file;
+                    ctx->station_lease_until=KeQueryInterruptTime()+2000ull*10000u;
+                }
+                if (ctx->chip.published && !ctx->chip.quiescent && radio->stop_error) ctx->failed=TRUE;
+                status=result==MT_OK ? STATUS_SUCCESS : result==MT_PENDING ? STATUS_RETRY : STATUS_DEVICE_HARDWARE_ERROR;
+            } else status=STATUS_RETRY;
+        }
+    }
+    WdfRequestComplete(request,status);
+}
+
 static VOID MtDrainManagedMonitor(MT_DEVICE *ctx) {
     mt_radio_session *radio=&ctx->radio.session;
     const ULONGLONG deadline=KeQueryInterruptTime()+250u*10000u;
@@ -475,6 +557,10 @@ VOID MtFileCleanup(WDFFILEOBJECT file) {
     BOOLEAN failed;
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
 #ifdef MT7925_WIFICX
+    if (ctx->station_observer==file) {
+        MtRevokeStationAuthorization(ctx);
+        ctx->station_observer=NULL;
+    }
     if (ctx->awdl_owner==file) {
         ctx->writes_enabled=ctx->powered && !ctx->removed;
         MtDrainManagedMonitor(ctx);
@@ -510,15 +596,20 @@ static VOID MtDispatch(WDFQUEUE queue, WDFREQUEST request, size_t output_length,
     if (code == IOCTL_MT_RADIO_AWDL) op = MT_RADIO_AWDL;
     if (code == IOCTL_MT_RADIO_START_STATION) op = MT_RADIO_START_STATION;
 #ifdef MT7925_WIFICX
+    WDFFILEOBJECT file=WdfRequestGetFileObject(request);
+    MtExpireStationAuthorization(ctx);
+    if (code==IOCTL_MT_STATION_QUERY || code==IOCTL_MT_STATION_OBSERVE) {
+        MtStationObservation(ctx,request,file,code,input_length,output_length);
+        return;
+    }
     if (code==IOCTL_MT_RADIO_ATTACH) op=MT_RADIO_ATTACH;
     if (code==IOCTL_MT_RADIO_DETACH) op=MT_RADIO_DETACH;
-    WDFFILEOBJECT file=WdfRequestGetFileObject(request);
     if (!file || (op!=MT_RADIO_ATTACH && op!=MT_RADIO_STATUS && op!=MT_RADIO_DIAGNOSTICS &&
         op!=MT_RADIO_DETACH && op!=MT_RADIO_CHANNEL && op!=MT_RADIO_TX && op!=MT_RADIO_POLL &&
         op!=MT_RADIO_ADDRESS && op!=MT_RADIO_AWDL)) {
         WdfRequestComplete(request,STATUS_INVALID_DEVICE_REQUEST);return;
     }
-    if (op==MT_RADIO_ATTACH && ctx->awdl_owner && ctx->awdl_owner!=file) {
+    if (op==MT_RADIO_ATTACH && ((ctx->awdl_owner && ctx->awdl_owner!=file) || ctx->station_observer==file)) {
         WdfRequestComplete(request,STATUS_DEVICE_BUSY);return;
     }
     if (op!=MT_RADIO_ATTACH && op!=MT_RADIO_STATUS && op!=MT_RADIO_DIAGNOSTICS && ctx->awdl_owner!=file) {

@@ -5,6 +5,7 @@
 #include "mt7925_device.h"
 #include "mt7925_bridge.h"
 #include "mt7925_shutdown.h"
+#include "mt7925_wlan.h"
 
 namespace {
 std::atomic<bool> stop_requested{false};
@@ -35,6 +36,7 @@ int wmain(int argc,wchar_t** argv) {
     std::cout<<"MT7925 native radio-link v3 backend (experimental)\n"
       "--run --firmware DIR --country XX --channel N --power-half-dbm N\n"
       "--run --managed-station --channel 44|149 [--seconds N]\n"
+      "--watch-windows-station --seconds 1..600\n"
       "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel (bounded trial). Legacy OFDM, 20 MHz.\n"
       "--station-context requires --fixed-channel, --seconds and a v2 driver. Adds an unassociated station beside the monitor.\n"
       "--check-router requires --station-context and AWDL_ROUTER_SSID. Only checks for matching beacons, never joins.\n"
@@ -48,6 +50,17 @@ int wmain(int argc,wchar_t** argv) {
     return 0;
   }
   try {
+    if(std::wstring(argv[1])==L"--watch-windows-station") {
+      if(argc!=4 || std::wstring(argv[2])!=L"--seconds")
+        throw std::runtime_error("--watch-windows-station requires only --seconds 1..600");
+      const int seconds=number(argv[3]);
+      if(seconds<1 || seconds>600)
+        throw std::runtime_error("--watch-windows-station requires only --seconds 1..600");
+      if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
+      const auto deadline=GetTickCount64()+uint64_t(seconds)*1000;
+      mt7925::watch_station([deadline]{return stop_requested.load() || GetTickCount64()>=deadline;},std::cerr);
+      return 0;
+    }
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};
     std::filesystem::path folder,stop_file,capture_file;bool run=false,country=false,channel=false,power=false,env=false;
     int seconds=0;bool fixed_channel=false,station_context=false,check_router=false,match_5ghz=false;
@@ -119,7 +132,7 @@ int wmain(int argc,wchar_t** argv) {
     PipeServer pipe(RADIO_LINK_PIPE_NAME,stopping);
     if(!pipe.valid())throw std::runtime_error("radio pipe unavailable (another backend may be running)");
     if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
-    mt7925::Device driver;
+    mt7925::Device driver(managed_station);
     mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),station_context,
                             std::cerr,std::move(ssid),check_awdl_pause,station_first,managed_station);
     std::exception_ptr failure;

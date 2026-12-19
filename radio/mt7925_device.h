@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include "mt7925_codec.h"
+#include "../driver/mt7925/managed/authorization.h"
 
 namespace mt7925 {
 inline std::runtime_error win_error(const char* message) {
@@ -68,13 +69,34 @@ class Device {
   HANDLE handle_=INVALID_HANDLE_VALUE;
   std::mutex mutex_;
 public:
-  Device() {
+  explicit Device(bool shared=false) {
     const auto path=find_device();
-    handle_=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+    const DWORD sharing=shared ? FILE_SHARE_READ|FILE_SHARE_WRITE : 0;
+    handle_=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,sharing,nullptr,OPEN_EXISTING,0,nullptr);
     if(handle_==INVALID_HANDLE_VALUE)throw win_error("open MT7925 candidate");
   }
   ~Device(){if(handle_!=INVALID_HANDLE_VALUE)CloseHandle(handle_);} // Kernel file cleanup fences DMA.
   Device(const Device&)=delete;Device& operator=(const Device&)=delete;
+  mt_station_status station_status() {
+    static_assert(sizeof(mt_station_status)==24);
+    mt_station_status state{};DWORD bytes=0;
+    if(!DeviceIoControl(handle_,CTL_CODE(FILE_DEVICE_UNKNOWN,MT_STATION_QUERY,METHOD_BUFFERED,FILE_READ_DATA),
+        nullptr,0,&state,sizeof(state),&bytes,nullptr))throw win_error("read MT7925 station state");
+    if(bytes!=sizeof(state) || state.version!=MT_STATION_OBSERVATION_VERSION || !state.luid ||
+       (state.flags&~MT_STATION_AUTHORIZED) || (state.flags && !state.generation))
+      throw std::runtime_error("invalid MT7925 station observation ABI");
+    return state;
+  }
+  bool observe_station(mt_station_observation* observation) {
+    static_assert(sizeof(mt_station_observation)==64);
+    DWORD bytes=0;
+    if(!DeviceIoControl(handle_,CTL_CODE(FILE_DEVICE_UNKNOWN,MT_STATION_OBSERVE,METHOD_BUFFERED,FILE_READ_DATA|FILE_WRITE_DATA),
+        observation,observation ? sizeof(*observation) : 0,nullptr,0,&bytes,nullptr)) {
+      if(GetLastError()==ERROR_RETRY)return false;
+      throw win_error("apply MT7925 station observation");
+    }
+    return true;
+  }
   std::string diagnostics() {
     const std::lock_guard<std::mutex> lock(mutex_);
     std::array<uint8_t,2436> out{};DWORD count=0;

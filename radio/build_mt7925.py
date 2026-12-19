@@ -32,6 +32,7 @@ def main():
     files = ['CMakeLists.txt','build_mt7925.py','winawdl_mt7925.cpp','mt7925_codec.h','mt7925_device.h','mt7925_bridge.h','mt7925_rx_diagnostics.h','mt7925_shutdown.h','mt7925_txpower.h','tests/mt7925_txpower_test.cpp','pipe_server.h','radio_link.h','frame_capture.h','tests/frame_capture_test.cpp','tests/mt7925_bridge_test.cpp','tests/pipe_server_test.cpp']
     files += ['mt7925_txs.h','tests/mt7925_txs_test.cpp']
     files += ['mt7925_station.h','tests/mt7925_station_test.cpp']
+    files += ['mt7925_wlan.h','../driver/mt7925/managed/authorization.h']
     hashes = {f:hashlib.sha256((source/f).read_bytes()).hexdigest() for f in files}
     report = {'source_sha256':hashes,'compiler':str(compiler),'sdk':version,'commands':[], 'hardware_access':False}
     def run(cmd, cwd):
@@ -43,7 +44,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix='mt7925-usermode-') as temp:
             for filename in ('winawdl_mt7925.cpp','tests/mt7925_bridge_test.cpp','tests/pipe_server_test.cpp','tests/frame_capture_test.cpp','tests/mt7925_txpower_test.cpp','tests/mt7925_txs_test.cpp','tests/mt7925_station_test.cpp'):
                 target=out/(Path(filename).stem+'.exe')
-                run([compiler,'/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/utf-8','/I'+str(source),'/Fe:'+str(target),'/Fo:'+str(Path(temp)/(target.stem+'.obj')),source/filename,'/link','setupapi.lib','bcrypt.lib'],temp)
+                run([compiler,'/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/utf-8','/I'+str(source),'/Fe:'+str(target),'/Fo:'+str(Path(temp)/(target.stem+'.obj')),source/filename,
+                    '/link','setupapi.lib','bcrypt.lib','iphlpapi.lib','wlanapi.lib'],temp)
                 run([target,'--help'] if filename=='winawdl_mt7925.cpp' else [target],temp)
             # Omit --run and all hardware inputs even when testing argument rejection.
             for flags, missing in [([], '--fixed-channel'), (['--fixed-channel'], '--seconds')]:
@@ -70,6 +72,12 @@ def main():
                 trial = subprocess.run(cmd, cwd=temp, env=env, capture_output=True, text=True, timeout=5)
                 if trial.returncode != 1 or '--managed-station requires --run and channel 44 or 149' not in trial.stderr:
                     raise RuntimeError('unsafe managed station arguments accepted')
+                report['managed_station_argument_checks'] += 1
+            for flags in ([], ['--seconds','0'], ['--seconds','601'], ['--seconds','60','--run']):
+                trial = subprocess.run([str(out/'winawdl_mt7925.exe'), '--watch-windows-station', *flags],
+                    cwd=temp, env=env, capture_output=True, text=True, timeout=5)
+                if trial.returncode != 1 or '--watch-windows-station requires only --seconds' not in trial.stderr:
+                    raise RuntimeError('invalid WLAN watcher arguments accepted')
                 report['managed_station_argument_checks'] += 1
             if args.mutations:
                 mutations = [

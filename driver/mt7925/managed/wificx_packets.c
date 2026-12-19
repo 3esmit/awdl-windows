@@ -25,8 +25,9 @@ typedef struct MT_CX_PACKETS {
     WDFSPINLOCK lock;
     WDFTIMER timer;
     WDFWORKITEM work;
+    NETADAPTER adapter;
     NETPACKETQUEUE tx_queue,rx_queue;
-    BOOLEAN armed,ready_for_tx,associated,notify_rx,tx_blocked,work_queued;
+    BOOLEAN armed,ready_for_tx,associated,notify_rx,tx_blocked,work_queued,media_connected;
     ULONG tx_generation;
     UINT64 data_generation;
     MT_CX_FRAME_QUEUE tx,rx;
@@ -48,6 +49,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MT_CX_PACKET_QUEUE, MtGetPacketQueue)
 
 static EVT_WDF_WORKITEM MtCxPacketWork;
 static EVT_WDF_TIMER MtCxPacketTimer;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP MtCxAdapterCleanup;
 static EVT_PACKET_QUEUE_START MtCxStartQueue;
 static EVT_PACKET_QUEUE_ADVANCE MtCxTxAdvance;
 static EVT_PACKET_QUEUE_ADVANCE MtCxRxAdvance;
@@ -65,6 +67,31 @@ static VOID MtCxPopFrame(MT_CX_FRAME_QUEUE *queue)
 {
     queue->first=(queue->first+1)%MT_CX_PACKET_COUNT;
     --queue->count;
+}
+
+/* Call from the passive packet worker, or after that worker has been
+ * flushed. Network callbacks can run inside NetAdapterSetLinkState. */
+static VOID MtCxPublishMedia(MT_CX_PACKETS *packets)
+{
+    NETADAPTER adapter=NULL;
+    BOOLEAN connected;
+    WdfSpinLockAcquire(packets->lock);
+    connected=packets->associated && packets->data_generation!=0;
+    if (packets->adapter && packets->media_connected!=connected) {
+        adapter=packets->adapter;
+        packets->media_connected=connected;
+        WdfObjectReference(adapter);
+    }
+    WdfSpinLockRelease(packets->lock);
+    if (adapter) {
+        NET_ADAPTER_LINK_STATE state;
+        if (connected)
+            NET_ADAPTER_LINK_STATE_INIT(&state,NET_ADAPTER_LINK_SPEED_UNKNOWN,MediaConnectStateConnected,
+                MediaDuplexStateHalf,NetAdapterPauseFunctionTypeUnsupported,NetAdapterAutoNegotiationFlagNone);
+        else NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&state);
+        NetAdapterSetLinkState(adapter,&state);
+        WdfObjectDereference(adapter);
+    }
 }
 
 static VOID MtCxNotifyRx(MT_CX_PACKETS *packets)
@@ -163,9 +190,31 @@ NTSTATUS MtCxPacketsBindAdapter(WDFDEVICE device,NETADAPTER adapter)
     MT_CX_ADAPTER_PACKETS *context;
     NTSTATUS status;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs,MT_CX_ADAPTER_PACKETS);
+    attrs.EvtCleanupCallback=MtCxAdapterCleanup;
     status=WdfObjectAllocateContext(adapter,&attrs,(PVOID *)&context);
     if (NT_SUCCESS(status)) context->device=MtGetPackets(device);
     return status;
+}
+
+VOID MtCxPacketsAdapterReady(WDFDEVICE device,NETADAPTER adapter)
+{
+    MT_CX_PACKETS *packets=MtGetPackets(device);
+    WdfSpinLockAcquire(packets->lock);
+    packets->adapter=adapter;
+    packets->media_connected=FALSE;
+    WdfSpinLockRelease(packets->lock);
+}
+
+static VOID MtCxAdapterCleanup(WDFOBJECT adapter)
+{
+    MT_CX_PACKETS *packets=MtGetAdapterPackets(adapter)->device;
+    if (!packets) return;
+    WdfSpinLockAcquire(packets->lock);
+    if (packets->adapter==adapter) {
+        packets->adapter=NULL;
+        packets->media_connected=FALSE;
+    }
+    WdfSpinLockRelease(packets->lock);
 }
 
 VOID MtCxPacketsArm(WDFDEVICE device,mt_radio_session *radio)
@@ -210,6 +259,7 @@ VOID MtCxPacketsStop(WDFDEVICE device)
     WdfSpinLockRelease(packets->lock);
     (void)WdfTimerStop(packets->timer,TRUE);
     WdfWorkItemFlush(packets->work);
+    MtCxPublishMedia(packets);
     MtCxNotifyTx(packets);
 }
 
@@ -235,11 +285,15 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
     int result=MT_PENDING;
 
     WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+    MtExpireStationAuthorization(ctx);
     WdfSpinLockAcquire(packets->lock);
     if (!packets->associated || !ctx->powered || ctx->removed || ctx->failed || !radio->station_bound) {
-        packets->work_queued=FALSE;
         WdfSpinLockRelease(packets->lock);
         WdfWaitLockRelease(ctx->lifecycle_lock);
+        MtCxPublishMedia(packets);
+        WdfSpinLockAcquire(packets->lock);
+        packets->work_queued=FALSE;
+        WdfSpinLockRelease(packets->lock);
         return;
     }
     tx.length=0;
@@ -275,6 +329,7 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
     }
     ctx->writes_enabled=FALSE;
     WdfWaitLockRelease(ctx->lifecycle_lock);
+    MtCxPublishMedia(packets);
 
     if (tx.length && result!=MT_FULL && result!=MT_PENDING) {
         WdfSpinLockAcquire(packets->lock);

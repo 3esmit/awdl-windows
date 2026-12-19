@@ -51,7 +51,19 @@ $session.DriverHash = '<SHA256 of the signed mt7925_wificx.sys>'
 .\tools\Session.ps1 -Action Start @session -ManagedStation -Channel 149
 ```
 
-Use channel 44 or 149 to match the driver build. The controller will only attach on that channel and verifies the installed network-class driver and its signed file digest. `-Action Stop` releases the AWDL monitor and virtual interface while the Windows station keeps its current state. You can attach again without restarting the card. The experimental image still blocks ordinary Wi-Fi traffic. The managed driver and iPhone still need a live interoperability test.
+Use channel 44 or 149 to match the driver build. The controller will only attach on that channel and verifies the installed network-class driver and its signed file digest. `-Action Stop` releases the AWDL monitor and virtual interface while the Windows station keeps its current state. You can attach again without restarting the card. The managed driver and iPhone still need a live interoperability test.
+
+### Observe Windows Wi-Fi authorization
+
+With the signed lab package already installed, run the matching, verified radio helper in a separate administrator console. Start it before connecting to a saved WPA2-Personal/CCMP profile on the driver's channel from Windows' Wi-Fi panel. The helper checks the existing connection and leaves profile selection and credentials to Windows.
+
+```powershell
+.\winawdl_mt7925.exe --watch-windows-station --seconds 600
+```
+
+Windows controls access to current connection details through its precise location permission. If the query is denied, the helper exits and ordinary Wi-Fi traffic stays closed. The helper keeps network names and access point addresses out of its logs. Leave it running across AWDL attach and detach. Ending the helper releases Wi-Fi authorization and leaves the AWDL session available. [Windows Wi-Fi location permission](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes)
+
+For a coexistence test, check the MT7925 with [the station probe](../tools/Test-MT7925Station.ps1) before starting AirDrop, during a transfer, and after stopping it. Use the interface-bound TCP option with a consenting endpoint to confirm that the traffic goes through this Wi-Fi card.
 
 ## Check one router
 

@@ -32,6 +32,7 @@ NTSTATUS MtCxInitializeDevice(WDFDEVICE device)
 NTSTATUS MtCxPublishCapabilities(WDFDEVICE device, uint32_t primary, uint32_t streams)
 {
     static const UINT16 ofdmRates[] = {12, 18, 24, 36, 48, 72, 96, 108};
+    DOT11_AUTH_CIPHER_PAIR wpa2 = {DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_CCMP};
     WIFI_DEVICE_CAPABILITIES capabilities;
     WIFI_STATION_CAPABILITIES stationCapabilities;
     WIFI_BAND_CAPABILITIES bands = {0};
@@ -54,11 +55,15 @@ NTSTATUS MtCxPublishCapabilities(WDFDEVICE device, uint32_t primary, uint32_t st
     status = WifiDeviceSetDeviceCapabilities(device, &capabilities);
     if (!NT_SUCCESS(status)) return status;
 
-    /* Do not advertise an authentication or cipher capability before Windows
-     * can install the associated keys and authorize the actual hardware port. */
     WIFI_STATION_CAPABILITIES_INIT(&stationCapabilities);
     stationCapabilities.ScanSSIDListSize = MT_SCAN_MAX_SSIDS;
     stationCapabilities.DesiredSSIDListSize = 1;
+    stationCapabilities.KeyMappingTableSize = 1;
+    stationCapabilities.DefaultKeyTableSize = 1;
+    stationCapabilities.NumSupportedUnicastAlgorithms = 1;
+    stationCapabilities.UnicastAlgorithmsList = &wpa2;
+    stationCapabilities.NumSupportedMulticastDataAlgorithms = 1;
+    stationCapabilities.MulticastDataAlgorithmsList = &wpa2;
     status = WifiDeviceSetStationCapabilities(device, &stationCapabilities);
     if (!NT_SUCCESS(status)) return status;
 
@@ -136,7 +141,13 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterSetLinkState(adapter, &disconnected);
     MtCxEnablePort(device, (WDI_PORT_ID)port);
     status = NetAdapterStart(adapter);
-    if (!NT_SUCCESS(status)) MtCxQuiesceTasks(device);
+    if (NT_SUCCESS(status)) {
+        const NET_LUID luid=NetAdapterGetNetLuid(adapter);
+        MtCxPacketsAdapterReady(device,adapter);
+        WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+        ctx->station_luid=luid.Value;
+        WdfWaitLockRelease(ctx->lifecycle_lock);
+    } else MtCxQuiesceTasks(device);
     return status;
 }
 

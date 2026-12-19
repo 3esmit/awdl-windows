@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "mt7925_station.h"
+#include "mt7925_wlan.h"
 #include <cstdio>
 
 using namespace mt7925;
@@ -12,6 +13,49 @@ void check(bool value,const char* name) {
 constexpr std::array<uint8_t,6> ap={2,3,4,5,6,7};
 const Bytes name={'L','a','b'};
 const Bytes personal={1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+void windows_authorization() {
+  const mt_station_status state{MT_STATION_OBSERVATION_VERSION,0,115,7};
+  WLAN_CONNECTION_ATTRIBUTES wlan{};
+  auto& association=wlan.wlanAssociationAttributes;
+  auto& security=wlan.wlanSecurityAttributes;
+  wlan.isState=wlan_interface_state_connected;
+  wlan.wlanConnectionMode=wlan_connection_mode_profile;
+  association.dot11BssType=dot11_BSS_type_infrastructure;
+  association.dot11Ssid.uSSIDLength=static_cast<ULONG>(name.size());
+  std::copy(name.begin(),name.end(),association.dot11Ssid.ucSSID);
+  std::copy(ap.begin(),ap.end(),association.dot11Bssid);
+  security.bSecurityEnabled=TRUE;
+  security.dot11AuthAlgorithm=DOT11_AUTH_ALGO_RSNA_PSK;
+  security.dot11CipherAlgorithm=DOT11_CIPHER_ALGO_CCMP;
+  auto observation=station_observation(state,wlan);
+  auto matches=[&](const mt_station_observation& candidate) {
+    return mt_station_observation_matches(&state,&candidate,ap.data(),name.data(),static_cast<uint32_t>(name.size()))!=0;
+  };
+  check(observation && matches(*observation),"reports the correct interface, generation, and access point");
+  if(!observation)return;
+  auto changed=*observation;
+  ++changed.luid;check(!matches(changed),"rejects another interface");
+  changed=*observation;++changed.generation;check(!matches(changed),"rejects another association generation");
+  changed=*observation;changed.bssid[5]^=1;check(!matches(changed),"rejects another access point on the same SSID");
+  changed=*observation;changed.ssid[2]^=1;check(!matches(changed),"rejects another network on the same access point");
+  changed=*observation;++changed.reserved[1];check(!matches(changed),"rejects undefined observation fields");
+  check(!station_observation(mt_station_status{1,0,115,0},wlan),"rejects a driver without committed station keys");
+  wlan.isState=wlan_interface_state_authenticating;
+  check(!station_observation(state,wlan),"rejects ongoing authentication");
+  wlan.isState=wlan_interface_state_connected;
+  wlan.wlanConnectionMode=wlan_connection_mode_discovery_secure;
+  check(!station_observation(state,wlan),"requires a Windows profile");
+  wlan.wlanConnectionMode=wlan_connection_mode_profile;
+  security.bSecurityEnabled=FALSE;
+  check(!station_observation(state,wlan),"rejects an unprotected connection");
+  security.bSecurityEnabled=TRUE;security.bOneXEnabled=TRUE;
+  check(!station_observation(state,wlan),"rejects unsupported enterprise mode");
+  security.bOneXEnabled=FALSE;security.dot11CipherAlgorithm=DOT11_CIPHER_ALGO_TKIP;
+  check(!station_observation(state,wlan),"rejects a different cipher");
+  security.dot11CipherAlgorithm=DOT11_CIPHER_ALGO_CCMP;
+  association.dot11Ssid.uSSIDLength=33;
+  check(!station_observation(state,wlan),"rejects an oversized WLAN SSID");
+}
 void element(Bytes& p,uint8_t id,const Bytes& value) {
   p.push_back(id);
   p.push_back(uint8_t(value.size()));
@@ -133,6 +177,7 @@ int main() {
   s=personal;s.pop_back();check(!router_beacon(secured(s),6,name),"short capabilities");
   s=personal;s.insert(s.end(),{1,0});check(!router_beacon(secured(s),6,name),"missing PMKID");
   s=personal;s.insert(s.end(),{0,0,0});check(!router_beacon(secured(s),6,name),"partial group management suite");
+  windows_authorization();
   std::printf("%d checks, %d failures\n",checks,failures);
   return failures?1:0;
 }
