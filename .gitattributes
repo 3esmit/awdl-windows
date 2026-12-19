@@ -1,0 +1,10 @@
+# Keep the imported sources byte-identical, including the driver INF.
+awdl/** -text
+driver/** -text
+radio/** -text
+upstream/** -text
+licenses/** -text
+tools/** text eol=lf
+tests/** text eol=lf
+docs/** text eol=lf
+README.md text eol=lf
