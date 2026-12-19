@@ -63,7 +63,16 @@ With the signed lab package already installed, run the matching, verified radio 
 
 Windows controls access to current connection details through its precise location permission. If the query is denied, the helper exits and ordinary Wi-Fi traffic stays closed. The helper keeps network names and access point addresses out of its logs. Leave it running across AWDL attach and detach. Ending the helper releases Wi-Fi authorization and leaves the AWDL session available. [Windows Wi-Fi location permission](https://learn.microsoft.com/en-us/windows/win32/nativewifi/wi-fi-access-location-changes)
 
-For a coexistence test, check the MT7925 with [the station probe](../tools/Test-MT7925Station.ps1) before starting AirDrop, during a transfer, and after stopping it. Use the interface-bound TCP option with a consenting endpoint to confirm that the traffic goes through this Wi-Fi card.
+### Verify a transfer on the same card
+
+Use a disposable file with a known SHA-256, an empty local receive folder and one reachable IPv4 TCP endpoint you control. Start the managed AWDL bridge and open the AirDrop receiver in the folder. Run the [station probe](../tools/Test-MT7925Station.ps1) with the digest of the signed driver. Send and accept the file when the probe reports that both interfaces are ready.
+
+```powershell
+.\tools\Test-MT7925Station.ps1 -DriverHash $session.DriverHash -TargetIPv4 $testHost -TargetPort $testPort `
+    -ReceivedFile $expectedDestination -FileHash $originalHash
+```
+
+The trial checks the active managed driver and bridge, brackets the file receipt with TCP connections bound to the physical MT7925, and verifies the file hash, AirDrop download mark and additional AWDL traffic. Leave Ethernet connected throughout. After stopping AirDrop, rerun the probe with the driver hash, host and port to check that the Wi-Fi route still works. The probe reports skipped hardware prerequisites as incomplete. [Windows interface binding](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)
 
 ### Open the dock controls
 
