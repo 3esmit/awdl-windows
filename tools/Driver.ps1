@@ -226,10 +226,11 @@ function Install-Radio($Info, $TestPackage) {
     if ((Get-Card).Inf -ne $Info.Inf -or (Get-StagedInf $TestPackage)) { throw 'Driver selection changed.' }
     $candidate = "$backup\candidate\$($TestPackage.Driver).inf"
     try {
-        Invoke-DriverTool $native @('/add-driver',$candidate,'/install')
+        # PnPUtil can stage successfully but report 259 when /install finds
+        # no higher-ranked driver. Stage first, then select the verified INF.
+        Invoke-DriverTool $native @('/add-driver',$candidate)
         $published = Get-StagedInf $TestPackage
         if (!$published) { throw 'Diagnostic driver was not staged.' }
-        # Windows can keep a higher-ranked Wi-Fi driver after staging the test package.
         if (!(Wait-Ready $Info.Id $TestPackage.Driver $TestPackage.Class $published)) {
             Assert-Idle $Info.Id
             if ((Get-Card).Inf -ne $Info.Inf) { throw 'Unexpected driver selection.' }

@@ -46,7 +46,7 @@ $signer = Read-Host 'Trusted signer certificate thumbprint (40 hex digits)'
 
 The installer stages a verified copy in `%ProgramFiles%\AWDL-MT7925-Recovery\candidate`, exports the original signed driver to its sibling folder `stock`, checks the catalog against the INF and SYS, then records the device instance and published INF in `device.json`. These recovery files belong to this PC. Keep them private and intact. The script refuses to overwrite an existing recovery folder.
 
-[Windows PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) stages the test driver. If Windows keeps the stock driver after successful staging, the script uses [WDK DevCon Update](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-update) for the supported hardware ID. An install error after staging starts triggers a rollback attempt. Verify `mt7925_bringup`, class `System` and problem code 0 before [starting a session](session.md). For the session's `-DriverHash`, hash the signed SYS, since signing changes the file.
+[Windows PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) stages the test driver. The script uses [WDK DevCon Update](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/devcon-update) to select it for the supported hardware ID. An install error after staging starts triggers a rollback attempt. Verify `mt7925_bringup`, class `System` and problem code 0 before [starting a session](session.md). For the session's `-DriverHash`, hash the signed SYS, since signing changes the file.
 
 ## Try the managed Wi-Fi package
 

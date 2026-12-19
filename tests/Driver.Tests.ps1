@@ -104,6 +104,9 @@ function Invoke-DriverTool($Tool,$Arguments) {
             if ($Arguments[1] -ne "backup\candidate\$($testPackage.Driver).inf") { throw 'Unexpected staged path' }
             $script:staged = @('oem90.inf')
             if ($installFails) { throw 'Simulated install failure' }
+            if ($requireUpdate -and $Arguments -contains '/install') {
+                throw 'PnPUtil staged the package but returned 259 because no device updated.'
+            }
         }
         '/delete-driver' {
             if ($Arguments[1] -ne 'oem90.inf' -or $Arguments[2] -ne '/uninstall' -or $Arguments.Count -ne 3) {
