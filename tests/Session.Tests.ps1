@@ -17,7 +17,7 @@ foreach ($invalid in '36','0','149 -v','-1') {
     throw "Unexpected AWDL channel accepted: $invalid"
 }
 foreach ($name in 'Assert-SessionInputs','Get-DedicatedCard','Get-ReadyInterface',
-        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Start-TimedSession') {
+        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Get-RouterReport','Start-TimedSession') {
     $node = $tree.Find({param($part)
         $part -is [Management.Automation.Language.FunctionDefinitionAst] -and $part.Name -eq $name
     }, $false)
@@ -178,10 +178,10 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
         'station' { $marker }
         'station44' { $marker }
         'station149' { $marker }
-        'router' { "$marker" + [Environment]::NewLine + 'MT7925 router check wpa2-psk-ccmp beacons=25' }
-        'match44' { "$marker" + [Environment]::NewLine + 'MT7925 router check wpa2-psk-ccmp beacons=25' }
+        'router' { $profileResult }
+        'match44' { $profileResult.Replace('group=ccmp','group=tkip').Replace('dbm=-55','dbm=unknown') }
         'match149' { "$marker" + [Environment]::NewLine + 'MT7925 router check ambiguous beacons=2' }
-        'match36' { "$marker" + [Environment]::NewLine + 'MT7925 router check unseen beacons=0' }
+        'match36' { "$marker" + [Environment]::NewLine + 'MT7925 router check off-channel beacons=0' }
         'unseen' { "$marker" + [Environment]::NewLine + 'MT7925 router check unseen beacons=0' }
         'absent-report' { $marker }
         'no-interface' { $marker }
@@ -200,6 +200,8 @@ function Start-Sleep {
 }
 
 $marker = 'MT7925 station context ready (unassociated)'
+$profileResult = @($marker,'MT7925 router check matched beacons=25',
+    'MT7925 router profile interval=100 dtim=2 dbm=-55 privacy=1 rsn=1 group=ccmp pairwise-ccmp=1 psk=1 sae=0 pmf-capable=1 pmf-required=1') -join [Environment]::NewLine
 $RestartAfterCleanStop = $false
 $Seconds = 60
 $initialSsid = $env:AWDL_ROUTER_SSID
@@ -235,9 +237,13 @@ foreach ($case in 'default','station','station44','station149','monitor44','dela
                 if ($_.Exception.Message -ne 'Missing or conflicting router check result.') { throw }
             } elseif ($expected -or $_.Exception.Message -ne 'Session ended before awdl0 was ready.') { throw }
         }
-        if ($case -eq 'router' -and $run.Router -notlike '*(25 beacons)*WPA2-Personal with CCMP*No connection attempted.') {
+        if ($case -eq 'router' -and $run.Router -notlike '*(25 beacons)*Group cipher CCMP. Pairwise CCMP yes. PSK yes. SAE no. Protected management frames required.*-55 dBm*DTIM period 2.*No connection attempted.') {
             throw 'Missing selected network result'
         }
+        if ($case -eq 'match44' -and $run.Router -notlike '*channel 44*Group cipher TKIP. Pairwise CCMP yes.*Signal unavailable.*') {
+            throw 'Mixed cipher report missing'
+        }
+        if ($case -eq 'match36' -and $run.Router -notlike '*No shared 5 GHz channel*') { throw 'Incorrect fallback attribution' }
         if ($case -eq 'unseen' -and $run.Router -notlike '*(0 beacons)*No matching beacon*') {
             throw 'Missing negative result'
         }

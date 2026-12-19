@@ -324,8 +324,8 @@ int mt_runtime_prepare_data_rx_banked(mt_mcu_runtime *r, mt_desc *desc,
     r->data_prepared = 1;
     return MT_OK;
 }
-int mt_runtime_radio_receive(mt_mcu_runtime *r, uint8_t *scratch,
-    uint32_t scratch_capacity, uint32_t fcs, uint8_t *out,
+int mt_runtime_station_receive(mt_mcu_runtime *r, uint8_t *scratch,
+    uint32_t scratch_capacity, uint32_t fcs, uint32_t chains, uint8_t *out,
     uint32_t capacity, uint32_t *length) {
     uint32_t received=0;
     int error;
@@ -340,7 +340,12 @@ int mt_runtime_radio_receive(mt_mcu_runtime *r, uint8_t *scratch,
     event_fault(r,2,scratch,received,error);
     if (error) return error==1?MT_PENDING:error;
     /* A malformed/unsupported air frame is dropped, not a runtime fault. */
-    return mt_rx_radio_record_measured(scratch,received,fcs,out,capacity,length,&r->rx_stats);
+    return mt_rx_station_record(scratch,received,fcs,chains,out,capacity,length,&r->rx_stats);
+}
+int mt_runtime_radio_receive(mt_mcu_runtime *r, uint8_t *scratch,
+    uint32_t scratch_capacity, uint32_t fcs, uint8_t *out,
+    uint32_t capacity, uint32_t *length) {
+    return mt_runtime_station_receive(r,scratch,scratch_capacity,fcs,0,out,capacity,length);
 }
 
 int mt_runtime_prepare_data_tx(mt_mcu_runtime *r,mt_raw_tx *q,mt_desc *desc,uint64_t da,

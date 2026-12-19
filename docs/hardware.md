@@ -11,7 +11,7 @@ The tested setup is an x64 PC with a MediaTek MT7925, hardware ID `PCI\VEN_14C3&
 
 ## Why the Wi-Fi tile can disappear
 
-The [INF](../driver/mt7925/mt7925_bringup.inf) binds the physical adapter as a System device. Windows no longer has a wireless LAN interface on that card. The [radio driver](../driver/mt7925/radio_device.h) offers one session for channel management and frame exchange. The [transmit path](../driver/mt7925/tx_init.h) provisions a single monitor context. The standalone controller runs the tested fixed-channel configuration on channel 6.
+The [INF](../driver/mt7925/mt7925_bringup.inf) binds the physical adapter as a System device. Windows no longer has a wireless LAN interface on that card. The [radio driver](../driver/mt7925/radio_device.h) offers one session for channel management and frame exchange. The [transmit path](../driver/mt7925/tx_init.h) provisions a single monitor context. The standalone controller defaults to channel 6.
 
 The virtual `awdl0` interface is for peer traffic. It supplies no router association, DHCP service or default internet route. Stopping a session releases the AWDL interface. Only [restoring the original driver](driver.md#restore-wi-fi) returns this card to Windows Wi-Fi.
 
@@ -34,7 +34,7 @@ powershell.exe -NoProfile -File .\tests\Session.Tests.ps1
 if ($LASTEXITCODE) { throw 'Session tests failed' }
 ```
 
-The C harness runs the driver request handler and channel policy against simulated firmware. It checks the channel command with one and two streams on channels 6, 36, 44 and 149. Channel 36 is a driver fixture only. The harness also checks duplicate setup, conflicting addresses, invalid requests, outstanding traffic, stop, removal, timeouts and rejected commands. The [helper build](build.md) also tests the radio side. No hardware is accessed by these checks.
+The C harness runs the driver request handler and channel policy against simulated firmware. It checks the channel command with one and two streams on channels 6, 36, 44 and 149. Channel 36 is outside the AWDL operating set. The harness also checks duplicate setup, conflicting addresses, invalid requests, outstanding traffic, stop, removal, timeouts and rejected commands. Synthetic descriptors cover all 32 combinations of receive metadata groups and check that ordinary AWDL records are unchanged. The [helper build](build.md) also tests the radio side. No hardware is accessed by these checks.
 
 ### Channel 6 hardware test
 
@@ -47,6 +47,12 @@ The radio reported a clean STOP, the virtual adapter disappeared and the origina
 On December 19, 2026, a second 90-second session found the selected 5 GHz network on channel 149, used the same channel for AWDL and got the station acknowledgement. The helper counted 849 matching beacons after setup. Its initial security check grouped multiple conditions under `other-security`. This result cannot identify the specific condition or establish that the router needs reconfiguration.
 
 The AWDL daemon briefly saw one peer and received 146 action frames and 12 data frames. The independent RustyFiles test profile showed both context menu commands while the interface was up. They disappeared on reopening the menus after shutdown. There was no file transfer, peer identification, router association or IP traffic through the router in this test. The temporary driver and trust were removed and the original dedicated driver was verified after a clean stop.
+
+### Beacon measurements
+
+A follow-up 60-second test on channel 149 used a temporary package version 0.0.3.2. The helper read 560 matching beacons and reported separate group and pairwise cipher settings, management frame protection, signal strength and timing. AWDL came up but recorded no peers during this second run. The device stopped cleanly and the original dedicated driver was restored. The network name, access point address, security profile and signal measurements stay local.
+
+The [receive decoder](../driver/mt7925/raw_rx.c) reads group 3 using the pinned [MT7925 receive layout](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt7925/mac.c#L528-L544). It adds the optional dBm signal to a beacon's radiotap header only when a station is active and usable chain measurements exist. The 14-byte header remains valid when measurements are absent. A managed Windows station would also need [BSS signal information](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wdi-tlv-bss-entry-signal-info) and a [connection implementation](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/oid-wdi-task-connect).
 
 ### Repeating the experiment
 

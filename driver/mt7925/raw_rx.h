@@ -18,6 +18,10 @@ typedef struct mt_rx_stats {
     uint32_t short_rxd[3], short_header_bytes; /* RXD1/2/3 belong to this sample. */
     uint8_t short_header[16];
 } mt_rx_stats;
+/* With 1 or 2 station chains, append measured signal to beacon radiotap
+ * headers when available. Zero keeps the original 14-byte format. */
+int mt_rx_station_record(const uint8_t *,uint32_t,uint32_t,uint32_t,
+    uint8_t *,uint32_t,uint32_t *,mt_rx_stats *);
 MT_API int mt_rx_radio_record_measured(const uint8_t *, uint32_t, uint32_t,
     uint8_t *, uint32_t, uint32_t *, mt_rx_stats *);
 /* Converts one completed MT7925 RXD packet to the existing radio_link.h v3

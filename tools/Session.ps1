@@ -177,6 +177,35 @@ function Complete-Session($Folder, $Radio, $Daemon, $Device, $Finished) {
     }
 }
 
+function Get-RouterReport($Folder, $FixedChannel) {
+    $path = Join-Path $Folder 'radio.err'
+    $result = @(Select-String -LiteralPath $path -CaseSensitive -Pattern '^MT7925 router check (unseen|ambiguous|off-channel|matched) beacons=(\d+)$')
+    if ($result.Count -ne 1) { throw 'Missing or conflicting router check result.' }
+    $fields = $result[0].Matches[0].Groups
+    $finding = switch ($fields[1].Value) {
+        'unseen' { 'No matching beacon on this channel.' }
+        'off-channel' { 'No shared 5 GHz channel. The fallback network was not evaluated.' }
+        'ambiguous' { 'Multiple access points or conflicting beacon settings.' }
+        'matched' {
+            $format = '^MT7925 router profile interval=(\d+) dtim=(unknown|\d+) dbm=(unknown|-?\d+) privacy=([01]) rsn=(absent|other-version|1 group=(ccmp|tkip|other) pairwise-ccmp=([01]) psk=([01]) sae=([01]) pmf-capable=([01]) pmf-required=([01]))$'
+            $profiles = @(Select-String -LiteralPath $path -CaseSensitive -Pattern $format)
+            if ($profiles.Count -ne 1 -or $fields[2].Value -eq '0') { throw 'Expected one measured router profile.' }
+            $v = $profiles[0].Matches[0].Groups
+            $signal = if ($v[3].Value -eq 'unknown') { 'Signal unavailable.' } else { "Mean signal $($v[3].Value) dBm." }
+            $security = if (!$v[6].Success) {
+                if ($v[5].Value -eq 'absent') { 'No RSN declaration.' } else { 'Unrecognized RSN version.' }
+            } else {
+                $yes = 'no','yes'
+                $pmf = if ($v[11].Value -eq '1') { 'required' } elseif ($v[10].Value -eq '1') { 'optional' } else { 'unavailable' }
+                "Group cipher $($v[6].Value.ToUpperInvariant()). Pairwise CCMP $($yes[[int]$v[7].Value]). PSK $($yes[[int]$v[8].Value]). SAE $($yes[[int]$v[9].Value]). Protected management frames $pmf."
+            }
+            if ($v[4].Value -eq '0') { $security += ' Privacy bit is clear.' }
+            "$security $signal Beacon interval $($v[1].Value) TU. DTIM period $($v[2].Value)."
+        }
+    }
+    "Router check on channel $FixedChannel ($($fields[2].Value) beacons). $finding No connection attempted."
+}
+
 function Start-TimedSession($Source, $Device) {
     # Invalidate the previous clean stop before issuing any command to the card.
     $token = [guid]::NewGuid().ToString('N')
@@ -261,18 +290,7 @@ function Start-TimedSession($Source, $Device) {
     } finally {
         Complete-Session $folder $radio $daemon $Device $finished
     }
-    if ($RouterSsid) {
-        $result = @(Select-String -LiteralPath "$folder\radio.err" -CaseSensitive -Pattern '^MT7925 router check (unseen|ambiguous|other-security|wpa2-psk-ccmp) beacons=(\d+)$')
-        if ($result.Count -ne 1) { throw 'Missing or conflicting router check result.' }
-        $fields = $result[0].Matches[0].Groups
-        $finding = switch ($fields[1].Value) {
-            'unseen' { 'No matching beacon on this channel.' }
-            'ambiguous' { 'Multiple access points or conflicting security settings.' }
-            'other-security' { 'Matching beacon without the expected WPA2-Personal and CCMP declaration.' }
-            'wpa2-psk-ccmp' { 'Matching beacon advertises WPA2-Personal with CCMP.' }
-        }
-        Write-Output "Router check on channel $fixed ($($fields[2].Value) beacons). $finding No connection attempted."
-    }
+    if ($RouterSsid) { Get-RouterReport $folder $fixed }
 }
 
 if (![Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') { throw 'Use 64-bit PowerShell on Windows.' }

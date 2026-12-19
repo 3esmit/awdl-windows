@@ -40,28 +40,50 @@ inline void backpressure_pause() {
 class RouterCheck {
   Bytes ssid_;
   std::optional<RouterBeacon> first_;
-  bool ambiguous_=false;
+  bool ambiguous_=false,off_channel_=false;
   uint64_t count_=0;
+  int64_t signal_sum_=0,measurements_=0;
 public:
   explicit RouterCheck(Bytes ssid):ssid_(std::move(ssid)) {
     if(ssid_.size()>32)throw std::runtime_error("router SSID exceeds 32 bytes");
   }
   bool enabled() const {return !ssid_.empty();}
-  bool on_channel(std::span<const uint8_t> packet,uint32_t channel) const {
-    return router_beacon(packet,channel,ssid_).has_value();
+  bool select(std::span<const uint8_t> packet,uint32_t channel) {
+    first_=router_beacon(packet,channel,ssid_);
+    return first_.has_value();
   }
+  void fallback() {off_channel_=true;}
   void observe(std::span<const uint8_t> packet,uint32_t channel) {
+    // A similarly named 2.4 GHz network is not the selected 5 GHz AP.
+    if(off_channel_)return;
     const auto match=router_beacon(packet,channel,ssid_);
     if(!match)return;
     if(!first_)first_=match;
-    if(first_->bssid!=match->bssid || first_->security!=match->security)ambiguous_=true;
+    if(first_->bssid!=match->bssid || first_->security!=match->security ||
+       first_->interval!=match->interval || first_->dtim!=match->dtim)ambiguous_=true;
+    if(match->signal_dbm) {
+      signal_sum_+=*match->signal_dbm;
+      ++measurements_;
+    }
     ++count_;
   }
   void report(std::ostream& out) const {
     if(!enabled())return;
-    const char* status=!first_ ? "unseen" : ambiguous_ ? "ambiguous" :
-        first_->security==RouterSecurity::Wpa2Personal ? "wpa2-psk-ccmp" : "other-security";
+    const char* status=off_channel_ ? "off-channel" : !count_ ? "unseen" : ambiguous_ ? "ambiguous" : "matched";
     out<<"MT7925 router check "<<status<<" beacons="<<count_<<'\n';
+    if(!count_ || ambiguous_)return;
+    const auto& s=first_->security;
+    out<<"MT7925 router profile interval="<<first_->interval<<" dtim=";
+    if(first_->dtim)out<<unsigned(*first_->dtim);else out<<"unknown";
+    out<<" dbm=";
+    if(measurements_)out<<signal_sum_/measurements_;else out<<"unknown";
+    out<<" privacy="<<int(s.privacy);
+    if(s.rsn==RouterSecurity::Rsn::Version1) {
+      const char* group=s.group==station::ccmp ? "ccmp" : s.group==station::tkip ? "tkip" : "other";
+      out<<" rsn=1 group="<<group<<" pairwise-ccmp="<<int(s.ccmp)<<" psk="<<int(s.psk)
+         <<" sae="<<int(s.sae)<<" pmf-capable="<<int(s.pmf_capable)<<" pmf-required="<<int(s.pmf_required);
+    } else out<<" rsn="<<(s.rsn==RouterSecurity::Rsn::Absent?"absent":"other-version");
+    out<<'\n';
   }
 };
 
@@ -145,7 +167,7 @@ public:
           continue;
         }
         if(r.result)throw std::runtime_error("router channel check failed");
-        if(router_.on_channel(std::span<const uint8_t>(r.record).subspan(8),ch)) {
+        if(router_.select(std::span<const uint8_t>(r.record).subspan(8),ch)) {
           found=ch;
           break;
         }
@@ -155,7 +177,10 @@ public:
     // The daemon only supports these two 5 GHz channels. Never advertise
     // a different channel or change channels after creating the station.
     if(found==44 || found==149)primary_=found;
-    else if(!tune(6))throw std::runtime_error("cannot restore AWDL fallback channel");
+    else {
+      router_.fallback();
+      if(!tune(6))throw std::runtime_error("cannot restore AWDL fallback channel");
+    }
     return {found,primary_};
   }
   Reply stop(){return call(Stop);}

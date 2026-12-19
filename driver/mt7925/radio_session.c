@@ -215,7 +215,8 @@ int mt_radio_receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
         return MT_INVALID;
     error=mt_radio_service(s,16,&consumed);
     if (error && error!=MT_PENDING) return error;
-    error=mt_runtime_radio_receive(s->runtime,scratch,sc,s->fcs,out,capacity,length);
+    error=mt_runtime_station_receive(s->runtime,scratch,sc,s->fcs,
+        s->station_context ? s->nic.nss : 0,out,capacity,length);
     if (s->runtime->mcu.fault || s->runtime->rx.fault || s->runtime->data_rx.fault)
         return fail(s,error ? error : MT_FW_PROTOCOL);
     return error;

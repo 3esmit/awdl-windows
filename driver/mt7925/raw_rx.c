@@ -10,23 +10,24 @@ static uint32_t le32(const uint8_t *p) {
 static void put16(uint8_t *p, uint32_t n) {p[0]=(uint8_t)n; p[1]=(uint8_t)(n>>8);}
 static void put32(uint8_t *p, uint32_t n) {put16(p,n);put16(p+2,n>>16);}
 /* Shared layout calculation only: callers keep their own admission policy. */
-static int frame_offset(uint32_t d1,uint32_t d2,uint32_t total,uint32_t *result) {
+static int frame_offset(uint32_t d1,uint32_t d2,uint32_t total,uint32_t *result,uint32_t *group3) {
     static const uint32_t bits[5]={19,16,17,18,20};
     uint32_t offset=32,i,n;
     if (total<32 || ((d1&(1u<<20)) && !(d1&(1u<<18)))) return MT_INVALID;
     for (i=0;i<5;++i) if (d1&(1u<<bits[i])) {
         n=i==4 ? 96u : 16u;
         if (n>total-offset) return MT_INVALID;
+        if (group3 && bits[i]==18) *group3=offset;
         offset+=n;
     }
     n=2*((d2>>13)&7u);
     if (n>total-offset) return MT_INVALID;
     *result=offset+n;return MT_OK;
 }
-static int decode(const uint8_t *p, uint32_t size, uint32_t fcs,
+static int decode(const uint8_t *p, uint32_t size, uint32_t fcs, uint32_t chains,
     uint8_t *out, uint32_t capacity, uint32_t *length, uint32_t *reason, uint32_t *own) {
     uint32_t d0,d1,d2,d3,total,type,offset,i,frame,fc,hdr,amsdu;
-    uint32_t channel,frequency,channel_flags;
+    uint32_t channel,frequency,channel_flags,group3=0,rcpi=0,rt=14;
     *reason=MT_RX_MALFORMED;*own=0;
     if (length) *length=0;
     if (!p || !out || !length || size<4 || fcs>1) return MT_INVALID;
@@ -46,7 +47,7 @@ static int decode(const uint8_t *p, uint32_t size, uint32_t fcs,
      * cipher payloads are those frames. Monitor setup will disable translation. */
     if (d2&0x80u) {*reason=MT_RX_TRANSLATED;return MT_PENDING;}
     if (d2&0x001f0000u) {*reason=MT_RX_CIPHER;return MT_PENDING;}
-    if (frame_offset(d1,d2,total,&offset)) return MT_INVALID;
+    if (frame_offset(d1,d2,total,&offset,&group3)) return MT_INVALID;
     frame=total-offset;
     if (frame<2+4*fcs) return MT_INVALID;
     fc=(uint32_t)p[offset]|(uint32_t)p[offset+1]<<8;
@@ -69,13 +70,24 @@ static int decode(const uint8_t *p, uint32_t size, uint32_t fcs,
     if (amsdu) frame-=2;
     if (frame>16384u-14u) return MT_INVALID;
     if (capacity<frame+22) {*reason=MT_RX_CAPACITY;return MT_FULL;}
-    /* radio_link RX=2; radiotap FLAGS + CHANNEL, aligned to 2 bytes.
-     * No RSSI/rate/TSFT is fabricated when metadata is unavailable. */
+    /* Pinned mt7925_mac_fill_rx reads per-chain RCPI in P-RXV word 3.
+     * Zero may be unpopulated. Values above 220 are reserved/unavailable.
+     * Only station beacons carry the strongest measured chain. */
+    if (group3 && chains && chains<=2 && fc==0x80 && frame>=36+4*fcs &&
+        frame<16384u-14u && capacity>frame+22) {
+        for (i=0;i<chains;++i) {
+            uint32_t value=p[group3+12+i];
+            if (value>rcpi && value<=220) rcpi=value;
+        }
+        if (rcpi) rt=15;
+    }
+    /* radio_link RX=2; radiotap FLAGS + CHANNEL and optional dBm signal. */
     for (i=0;i<22;++i) out[i]=0;
-    put16(out,2);put32(out+4,frame+14);put16(out+10,14);put32(out+12,10);
+    put16(out,2);put32(out+4,frame+rt);put16(out+10,rt);put32(out+12,rcpi ? 0x2a : 10);
     out[16]=(uint8_t)(fcs ? 0x10 : 0);put16(out+18,frequency);put16(out+20,channel_flags);
-    for (i=0;i<frame;++i) out[22+i]=p[offset+i+(amsdu && i>=hdr ? 2u : 0u)];
-    *length=frame+22;
+    if (rcpi) out[22]=(uint8_t)(((int)rcpi-220)/2);
+    for (i=0;i<frame;++i) out[8+rt+i]=p[offset+i+(amsdu && i>=hdr ? 2u : 0u)];
+    *length=frame+8+rt;
     *reason=MT_RX_ACCEPT;
     return MT_OK;
 }
@@ -87,7 +99,7 @@ static void sample_short(const uint8_t *p,uint32_t fcs,mt_rx_stats *stats) {
     uint32_t offset=0,frame,i,n;
     if (!(d2&0x02000000u) || (d2&0x80u) || (d3&0x01000000u)) return;
     if (stats->short_candidates!=0xffffffffu) ++stats->short_candidates;
-    if (frame_offset(d1,d2,total,&offset) || total-offset<10u+4u*fcs) {
+    if (frame_offset(d1,d2,total,&offset,0) || total-offset<10u+4u*fcs) {
         if (stats->short_malformed!=0xffffffffu) ++stats->short_malformed;
         return;
     }
@@ -98,11 +110,11 @@ static void sample_short(const uint8_t *p,uint32_t fcs,mt_rx_stats *stats) {
     for(i=0;i<16;++i) stats->short_header[i]=i<n ? p[offset+i] : 0;
     stats->short_header_bytes=n;
 }
-int mt_rx_radio_record_measured(const uint8_t *p,uint32_t size,uint32_t fcs,
+int mt_rx_station_record(const uint8_t *p,uint32_t size,uint32_t fcs,uint32_t chains,
     uint8_t *out,uint32_t capacity,uint32_t *length,mt_rx_stats *stats) {
     static const uint32_t words[6]={1,1,2,2,2,3},bits[6]={25,26,23,24,25,24};
     uint32_t reason,own,i;
-    int result=decode(p,size,fcs,out,capacity,length,&reason,&own);
+    int result=decode(p,size,fcs,chains,out,capacity,length,&reason,&own);
     if (stats) {
         if (stats->outcomes[reason]!=0xffffffffu) ++stats->outcomes[reason];
         if (own && stats->to_local[reason]!=0xffffffffu) ++stats->to_local[reason];
@@ -116,6 +128,10 @@ int mt_rx_radio_record_measured(const uint8_t *p,uint32_t size,uint32_t fcs,
         if (own && reason!=MT_RX_ACCEPT) sample_short(p,fcs,stats);
     }
     return result;
+}
+int mt_rx_radio_record_measured(const uint8_t *p,uint32_t size,uint32_t fcs,
+    uint8_t *out,uint32_t capacity,uint32_t *length,mt_rx_stats *stats) {
+    return mt_rx_station_record(p,size,fcs,0,out,capacity,length,stats);
 }
 int mt_rx_radio_record(const uint8_t *p,uint32_t size,uint32_t fcs,
     uint8_t *out,uint32_t capacity,uint32_t *length) {

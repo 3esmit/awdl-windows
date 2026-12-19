@@ -220,7 +220,79 @@ static void failed_command(unsigned index, int response) {
     CHECK(calls == index);
 }
 
+static void beacon_signal(void) {
+    /* Group order 4,1,2,3,5. Include header padding so the end of the
+     * descriptor cannot be used to guess where the signal bytes live. */
+    uint8_t packet[256], legacy[256], record[256];
+    uint32_t size, old, len;
+    for (unsigned flags=0; flags<32; ++flags) {
+        unsigned start=32+16*((flags>>3&1)+(flags&1)+(flags>>1&1));
+        unsigned offset=start+(flags&4 ? 16 : 0)+(flags&16 ? 96 : 0)+6;
+        uint8_t *frame=packet+offset;
+        size=offset+36;
+        memset(packet,0,sizeof packet);
+        packet[0]=(uint8_t)size;
+        packet[3]=2<<3;
+        packet[6]=(uint8_t)flags;
+        packet[9]=3<<5;
+        packet[13]=149;
+        frame[0]=0x80;
+        memset(frame+4,255,6);
+        frame[10]=frame[16]=2;
+        frame[32]=100;
+        frame[34]=0x11;
+        if (flags&4) {
+            packet[start+12]=101;
+            packet[start+13]=156;
+            packet[start+14]=218;
+        }
+        if ((flags&16) && !(flags&4)) {
+            CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_INVALID);
+            CHECK(!len);
+            continue;
+        }
+        CHECK(mt_rx_radio_record(packet,size,0,legacy,sizeof legacy,&old)==MT_OK);
+        CHECK(old==58 && legacy[10]==14 && legacy[12]==10 && !memcmp(legacy+22,frame,36));
+        for (unsigned chains=0; chains<=3; ++chains) {
+            CHECK(mt_rx_station_record(packet,size,0,chains,record,sizeof record,&len,NULL)==MT_OK);
+            if (!(flags&4) || !chains || chains>2) {
+                CHECK(len==old && !memcmp(record,legacy,old));
+                continue;
+            }
+            CHECK(len==59 && record[4]==51 && record[10]==15 && record[12]==0x2a);
+            CHECK(!memcmp(record+16,legacy+16,6) && !memcmp(record+23,frame,36));
+            CHECK((int8_t)record[22]==(chains==1 ? -59 : -32));
+        }
+        if (!(flags&4)) continue;
+        CHECK(mt_rx_station_record(packet,size,0,2,record,old,&len,NULL)==MT_OK);
+        CHECK(len==old && !memcmp(record,legacy,old));
+        CHECK(mt_rx_station_record(packet,size,0,2,record,old-1,&len,NULL)==MT_FULL && !len);
+        packet[0]=(uint8_t)(start+15);
+        CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_INVALID && !len);
+        packet[0]=(uint8_t)size;
+        packet[start+13]=255;
+        CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_OK);
+        CHECK(len==59 && (int8_t)record[22]==-59);
+        packet[start+12]=221;
+        CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_OK);
+        CHECK(len==old && !memcmp(record,legacy,old));
+        packet[start+12]=packet[start+13]=0;
+        CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_OK);
+        CHECK(len==old && !memcmp(record,legacy,old));
+        packet[start+13]=220;
+        CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_OK);
+        CHECK(len==59 && record[22]==0);
+        for (unsigned i=0; i<2; ++i) {
+            frame[0]=i ? 0x88 : 0xd0; /* AWDL QoS data and action */
+            CHECK(mt_rx_radio_record(packet,size,0,legacy,sizeof legacy,&old)==MT_OK);
+            CHECK(mt_rx_station_record(packet,size,0,2,record,sizeof record,&len,NULL)==MT_OK);
+            CHECK(len==old && !memcmp(record,legacy,old));
+        }
+    }
+}
+
 int main(void) {
+    beacon_signal();
     protocol();
     for (uint8_t nss = 1; nss <= 2; ++nss) {
         channel_context(6, 1, nss);

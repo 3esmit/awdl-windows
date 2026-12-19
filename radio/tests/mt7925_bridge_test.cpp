@@ -322,7 +322,7 @@ void router_tests(){
     // One poll per channel, including a stale frame from the wrong frequency.
     auto fixture=[&](uint32_t primary) {
       auto f=beacon;f[44]=uint8_t(primary);
-      auto p=rx_record(f,14);put32(p,12,10);put32(p,18,(5000+5*primary)|(0x100u<<16));
+      auto p=rx_record(f,14);put32(p,12,10);put32(p,18,primary==6 ? 2437u|(0x80u<<16) : (5000+5*primary)|(0x100u<<16));
       return p;
     };
     if(ch!=149)radio.receive.push_back(fixture(44));
@@ -333,15 +333,28 @@ void router_tests(){
     const auto expected=ch==44 || ch==149 ? ch : 6u;
     check(choice.router==ch && choice.awdl==expected && radio.channel==expected,"router channel or fallback applied");
     std::ostringstream before;match.report_router(before);
-    check(before.str()=="MT7925 router check unseen beacons=0\n" && radio.address_calls==0 && radio.tx_count==0,
+    const std::string none=expected==6 ? "MT7925 router check off-channel beacons=0\n" : "MT7925 router check unseen beacons=0\n";
+    check(before.str()==none && radio.address_calls==0 && radio.tx_count==0,
           "listening never transmits, creates a station or counts toward concurrent visibility");
     command(match,RADIO_LINK_SET_ADDRESS,own);
     rejects([&]{match.match_router_channel([]{return 0;});},"router channel selection cannot disturb an active station");
     rejects([&]{command(match,RADIO_LINK_SET_CHANNEL,{uint8_t(expected==6?44:6)});},"selected channel is fixed");
     if(expected!=6) {
-      radio.receive.push_back(fixture(ch));check(match.poll().empty(),"matched 5GHz beacon stays local");
-      std::ostringstream after;match.report_router(after);
-      check(after.str()=="MT7925 router check wpa2-psk-ccmp beacons=1\n","fresh beacon on selected channel");
+      if(ch==149) {
+        radio.receive.push_back(fixture(ch));check(match.poll().empty(),"matched 5GHz beacon stays local");
+        std::ostringstream after;match.report_router(after);
+        check(after.str().starts_with("MT7925 router check matched beacons=1\n"),"fresh beacon on selected channel");
+      }
+      auto twin=fixture(ch);twin[22+15]=twin[22+21]=0x72;
+      radio.receive.push_back(twin);check(match.poll().empty(),"different AP remains local");
+      std::ostringstream conflict;match.report_router(conflict);
+      check(conflict.str().starts_with("MT7925 router check ambiguous beacons=") &&
+            conflict.str().find("profile")==std::string::npos,"different access point suppresses profile even on first poll");
+    } else {
+      radio.receive.push_back(fixture(6));
+      check(match.poll().empty(),"same name on fallback stays local");
+      std::ostringstream fallback;match.report_router(fallback);
+      check(fallback.str()==none,"never count the 2.4 GHz network as the 5 GHz selection");
     }
   }
   Fake wrong;wrong.wrong_channel=true;
@@ -363,7 +376,9 @@ void router_tests(){
   feed(beacon);
   command(bridge,RADIO_LINK_SET_BSSID_FILTER,filter);
   feed(beacon);
-  check(report()=="MT7925 router check wpa2-psk-ccmp beacons=2\n","matches stay separate from the AWDL filter");
+  check(report()=="MT7925 router check matched beacons=2\n"
+        "MT7925 router profile interval=100 dtim=unknown dbm=unknown privacy=1 rsn=1 group=ccmp pairwise-ccmp=1 psk=1 sae=0 pmf-capable=0 pmf-required=0\n",
+        "matches stay separate from the AWDL filter");
   const auto& rx=bridge.rx_diagnostics();
   check(rx.returned_frames==0 && rx.capture_submitted==0 && rx.classes[RxDiagnostics::Bssid].count==5,
         "router frames never go to peer or capture");
@@ -378,6 +393,17 @@ void router_tests(){
   check(report()=="MT7925 router check ambiguous beacons=3\n","shared SSID cannot select a unique router");
   RouterCheck legacy({});std::ostringstream out;legacy.report(out);
   check(out.str().empty(),"no router output by default");
+  RouterCheck signal(target);
+  auto measured=beacon;measured[52]=2; // TKIP group, CCMP pairwise
+  measured.insert(measured.end(),{5,4,0,2,0,0});
+  for(uint8_t dbm:Bytes{196,206}) {
+    auto p=rx_record(measured,15);put32(p,12,0x2a);put32(p,18,2437u|(0x80u<<16));p[22]=dbm;
+    signal.observe(std::span<const uint8_t>(p).subspan(8),6);
+    measured[measured.size()-4]=1;
+  }
+  signal.report(out);
+  check(out.str().find("interval=100 dtim=2 dbm=-55 privacy=1 rsn=1 group=tkip pairwise-ccmp=1 psk=1")!=std::string::npos,
+        "average only measured signal and report group and pairwise ciphers separately");
   bridge.stop();
 }
 void rx_diagnostic_tests(){
