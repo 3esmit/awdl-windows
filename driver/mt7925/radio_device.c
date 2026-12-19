@@ -11,6 +11,7 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     if (!available) {
         d->session.ready=0;
         d->session.station_context=0;
+        d->session.awdl_pending_address=0;
         d->session.channel.monitor=0;d->session.channel.configured=0;
         mt_runtime_disarm(d->runtime);
         return MT_OK; /* Does not claim stop/DMA quiescence. */
@@ -40,7 +41,7 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
     int result=MT_INVALID;
     if (length) *length=0;
     if (!d || !d->runtime || !d->chip || !out || !length || capacity<MT_RADIO_REPLY_BYTES ||
-        (size && !in) || op<MT_RADIO_START || op>MT_RADIO_AWDL) return MT_INVALID;
+        (size && !in) || op<MT_RADIO_START || op>MT_RADIO_START_STATION) return MT_INVALID;
     if (op==MT_RADIO_DIAGNOSTICS) {
         const mt_pcie_mcu *m=&d->runtime->mcu;
         if (size || capacity<MT_RADIO_DIAGNOSTIC_BYTES) return MT_INVALID;
@@ -118,20 +119,28 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         }
         *length=MT_RADIO_DIAGNOSTIC_BYTES;return MT_OK;
     }
-    if (op==MT_RADIO_START) {
+    if (op==MT_RADIO_START || op==MT_RADIO_START_STATION) {
         if (size<56 || size>40u+16u+2u*MT_FW_MAX_SIZE || get32(in)!=1 ||
             get32(in+4)!=size-40 || get32(in+36)) return MT_INVALID;
         c.alpha2[0]=in[8];c.alpha2[1]=in[9];c.reserved[0]=in[10];c.reserved[1]=in[11];
         c.environment=get32(in+12);c.primary=get32(in+16);c.center=get32(in+20);
         c.width=get32(in+24);c.fcs=get32(in+28);c.cap_half_dbm=(int32_t)get32(in+32);
-        if (!mt_radio_config_valid(&c) || mt_fw_preflight_bundle(in+40,size-40,&preflight)) return MT_INVALID;
+        if (!mt_radio_config_valid(&c) || (op==MT_RADIO_START_STATION && (c.width!=20 || c.primary!=c.center)) ||
+            mt_fw_preflight_bundle(in+40,size-40,&preflight)) return MT_INVALID;
         if (!d->start_attempted && !d->chip->attempted && d->read_platform && d->prepare_data &&
             d->scratch && d->scratch_capacity>=MT_DATA_RX_CAPACITY) {
             d->start_attempted=1;
             result=d->read_platform(d->context,&d->platform);
             if (!result) result=d->prepare_data(d->context);
-            if (!result) result=mt_radio_start(&d->session,d->chip,d->runtime,in+40,size-40,
-                &c,&d->platform,d->scratch,d->scratch_capacity);
+            if (!result) {
+                if (op==MT_RADIO_START_STATION) {
+                    result=mt_radio_start_station(&d->session,d->chip,d->runtime,in+40,size-40,
+                        &c,&d->platform,d->scratch,d->scratch_capacity);
+                } else {
+                    result=mt_radio_start(&d->session,d->chip,d->runtime,in+40,size-40,
+                        &c,&d->platform,d->scratch,d->scratch_capacity);
+                }
+            }
             if (result && !d->session.error) d->session.error=result;
         }
     } else if (op==MT_RADIO_CHANNEL) {

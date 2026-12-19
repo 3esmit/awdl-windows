@@ -38,6 +38,7 @@ int wmain(int argc,wchar_t** argv) {
       "--station-context requires --fixed-channel, --seconds and a v2 driver. Adds an unassociated station beside the monitor.\n"
       "--check-router requires --station-context and AWDL_ROUTER_SSID. Only checks for matching beacons, never joins.\n"
       "--check-awdl-pause requires --station-context and the experimental pause-capable driver.\n"
+      "--station-first boots the unassociated station and waits for an AWDL client to enable the monitor.\n"
       "--match-5ghz listens for that router before station setup. Uses 149 or 44 if matched, otherwise stays on channel 6.\n"
       "--stop-file PATH permits the trial supervisor to request a graceful STOP.\n"
       "--capture PATH records filtered frame headers (32 MiB maximum); TX is local acceptance only.\n"
@@ -49,13 +50,14 @@ int wmain(int argc,wchar_t** argv) {
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};
     std::filesystem::path folder,stop_file,capture_file;bool run=false,country=false,channel=false,power=false,env=false;
     int seconds=0;bool fixed_channel=false,station_context=false,check_router=false,match_5ghz=false;
-    bool check_awdl_pause=false;
+    bool check_awdl_pause=false,station_first=false;
     for(int i=1;i<argc;++i) {
       const std::wstring key=argv[i];
       if(key==L"--run" && !run){run=true;continue;}
       if(key==L"--fixed-channel" && !fixed_channel){fixed_channel=true;continue;}
       if(key==L"--match-5ghz" && !match_5ghz){match_5ghz=true;continue;}
       if(key==L"--check-awdl-pause" && !check_awdl_pause){check_awdl_pause=true;continue;}
+      if(key==L"--station-first" && !station_first){station_first=true;continue;}
       if(key==L"--check-router") {
         if(check_router)throw std::runtime_error("duplicate --check-router");
         check_router=true;continue;
@@ -84,6 +86,8 @@ int wmain(int argc,wchar_t** argv) {
     if(station_context && !seconds)throw std::runtime_error("--station-context requires --seconds");
     if(check_router && !station_context)throw std::runtime_error("--check-router requires --station-context");
     if(check_awdl_pause && !station_context)throw std::runtime_error("--check-awdl-pause requires --station-context");
+    if(station_first && (!station_context || match_5ghz))
+      throw std::runtime_error("--station-first requires --station-context on an explicitly selected channel");
     if(match_5ghz && (!check_router || c.primary!=6))throw std::runtime_error("--match-5ghz requires --check-router and --channel 6");
     auto ssid=check_router ? selected_ssid() : mt7925::Bytes{};
     if(!run || folder.empty() || !country || !channel || !power)throw std::runtime_error("explicit --run and required configuration missing");
@@ -108,10 +112,11 @@ int wmain(int argc,wchar_t** argv) {
     if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
     mt7925::Device driver;
     mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),station_context,
-                            std::cerr,std::move(ssid),check_awdl_pause);
+                            std::cerr,std::move(ssid),check_awdl_pause,station_first);
     std::exception_ptr failure;
     try {
       session.start(request);
+      if(station_first)std::cerr<<"MT7925 station booted with the AWDL monitor off"<<std::endl;
       if(match_5ghz) {
         const auto choice=session.match_router_channel([]{return GetTickCount64();});
         c.primary=choice.awdl;

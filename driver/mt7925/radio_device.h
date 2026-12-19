@@ -12,6 +12,7 @@
 #define MT_RADIO_ADDRESS 0x80bu
 #define MT_RADIO_DIAGNOSTICS 0x80cu
 #define MT_RADIO_AWDL 0x80du
+#define MT_RADIO_START_STATION 0x80eu
 #define MT_RADIO_DIAGNOSTIC_BYTES 2436u
 /* Diagnostics v12 preserves prior field offsets (header size/version change).
  * At 724 and748, six LE32 words:
@@ -47,6 +48,8 @@ typedef struct mt_radio_device {
  * all input is consumed before reply fields overwrite the buffered request.
  * Result is envelope validation; operation result lives at reply offset8.
  * START: version,bundle_bytes,28-byte config,reserved,complete firmware bundle.
+ * START_STATION: same bytes, fixed 20 MHz. The monitor ready bit stays clear
+ * until the owner sets a shared address and explicitly starts the monitor.
  * CHANNEL: version,primary,center,width. TX: version,rate,no_ack,size,MPDU.
  * ADDRESS: v1,MAC6,zero2 or v2,MAC6,1,0 to reserve a station alongside AWDL.
  * The v2 result covers both firmware contexts. STATUS/POLL/STOP: empty.

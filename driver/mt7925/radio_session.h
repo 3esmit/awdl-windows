@@ -36,6 +36,7 @@ typedef struct mt_radio_session {
     mt_fw_result firmware;
     uint32_t attempted, ready, stopped, stage, fcs;
     uint32_t station_context; /* Secondary DEV/BSS acknowledged, still unassociated. */
+    uint32_t awdl_pending_address; /* Station first boot leaves the monitor without a client identity. */
     int32_t error, stop_error;
     mt_radio_rx_snapshot rx_snapshot[2];
     mt_txpower_result txpower;
@@ -50,6 +51,11 @@ typedef struct mt_radio_session {
  * No allocations are freed here, including after failed stop.
  */
 MT_API int mt_radio_start(mt_radio_session *,mt_chip *,mt_mcu_runtime *,
+    const uint8_t *,uint32_t,const mt_radio_config *,const mt_platform *,
+    uint8_t *,uint32_t);
+/* Same one-generation boot, with a fixed 20 MHz unassociated station and
+ * the AWDL monitor off. Association and a networking client are separate. */
+MT_API int mt_radio_start_station(mt_radio_session *,mt_chip *,mt_mcu_runtime *,
     const uint8_t *,uint32_t,const mt_radio_config *,const mt_platform *,
     uint8_t *,uint32_t);
 /* Stop is idempotent; failure is terminal until platform power removal. */

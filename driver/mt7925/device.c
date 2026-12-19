@@ -416,6 +416,7 @@ static VOID MtDispatch(WDFQUEUE queue, WDFREQUEST request, size_t output_length,
     if (code == IOCTL_MT_RADIO_ADDRESS) op = MT_RADIO_ADDRESS;
     if (code == IOCTL_MT_RADIO_DIAGNOSTICS) op = MT_RADIO_DIAGNOSTICS;
     if (code == IOCTL_MT_RADIO_AWDL) op = MT_RADIO_AWDL;
+    if (code == IOCTL_MT_RADIO_START_STATION) op = MT_RADIO_START_STATION;
     if (!ctx->prepared || (op != MT_RADIO_STATUS && op != MT_RADIO_DIAGNOSTICS && (!ctx->powered || ctx->removed || ctx->failed))) {
         WdfRequestComplete(request, STATUS_INVALID_DEVICE_STATE); return;
     }

@@ -10,6 +10,7 @@ param(
     [ValidateRange(60,600)][int] $Seconds = 300,
     [switch] $RestartAfterCleanStop,
     [switch] $StationContext,
+    [switch] $StationFirst,
     [switch] $CheckAwdlPause,
     [ValidateNotNullOrEmpty()][string] $RouterSsid,
     [switch] $Match5GHz,
@@ -28,6 +29,9 @@ $digests = @{
 }
 
 function Assert-SessionInputs {
+    if ($StationFirst -and (!$StationContext -or $Match5GHz)) {
+        throw '-StationFirst requires -StationContext with a fixed channel.'
+    }
     if ($CheckAwdlPause -and !$StationContext) { throw '-CheckAwdlPause requires -StationContext.' }
     if ($Match5GHz -and (!$RouterSsid -or $Channel -ne '6')) {
         throw '-Match5GHz requires -RouterSsid and the default channel 6 fallback.'
@@ -233,6 +237,7 @@ function Start-TimedSession($Source, $Device) {
         $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
             '--channel',$Channel,'--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
         if ($StationContext) { $argsRadio += '--station-context' }
+        if ($StationFirst) { $argsRadio += '--station-first' }
         if ($CheckAwdlPause) { $argsRadio += '--check-awdl-pause' }
         if ($RouterSsid) { $argsRadio += '--check-router' }
         if ($Match5GHz) { $argsRadio += '--match-5ghz' }
@@ -279,9 +284,11 @@ function Start-TimedSession($Source, $Device) {
                 # The radio confirms the unassociated context only after the daemon sends SET_ADDRESS.
                 $stationReady = !$StationContext -or
                     (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 station context ready \(unassociated\)$' -CaseSensitive -Quiet)
+                $stationBooted = !$StationFirst -or
+                    (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 station booted with the AWDL monitor off$' -CaseSensitive -Quiet)
                 $pauseChecked = !$CheckAwdlPause -or
                     (Select-String -LiteralPath "$folder\radio.err" -Pattern '^MT7925 AWDL monitor paused and resumed on the same station channel$' -CaseSensitive -Quiet)
-                if ($stationReady -and $pauseChecked) {
+                if ($stationReady -and $stationBooted -and $pauseChecked) {
                     $readyIndex = Get-ReadyInterface
                 }
                 if ($readyIndex) {

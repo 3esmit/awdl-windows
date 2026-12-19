@@ -302,6 +302,63 @@ static void awdl_switch(unsigned at, int response) {
     CHECK(calls == 5 && !radio.session.station_context && !runtime.active && !tx.active);
 }
 
+static int station_filter(void *ctx, uint32_t cmd, const uint8_t *p, uint32_t len,
+                          int wait, uint32_t *status) {
+    uint8_t expected[72] = {0};
+    expected[4] = 12; expected[6] = 68; expected[15] = 0x80;
+    CHECK(ctx == &radio && wait == 1 && status);
+    CHECK(cmd == (MT_MCU_UNI | 8u) && len == sizeof expected && !memcmp(p, expected, len));
+    CHECK(!radio.session.channel.monitor && !radio.session.channel.primary && !calls);
+    ++calls;
+    *status = fail_at ? 1 : 0;
+    return MT_OK;
+}
+
+static void parked_station(void) {
+    const uint8_t resume[] = {1,0,0,0, 1,0,0,0};
+    uint8_t global[sizeof v2];
+    mt_channel_control *channel = &radio.session.channel;
+    reset();
+    CHECK(mt_channel_stage_station(channel,149) == MT_INVALID);
+    channel->monitor = channel->primary = channel->center = channel->width = 0;
+    runtime.firmware.send = station_filter;
+    CHECK(mt_channel_stage_station(channel,14) == MT_INVALID);
+    CHECK(mt_channel_stage_station(channel,100) == MT_INVALID);
+    radio.session.domain.rules[2].flags = 0x80;
+    CHECK(mt_channel_stage_station(channel,149) == MT_INVALID && !calls);
+    radio.session.domain.rules[2].flags = 0;
+    CHECK(mt_channel_stage_station(channel,149) == MT_OK);
+    CHECK(calls == 1 && !channel->monitor && channel->primary == 149 && channel->center == 149 && channel->width == 20);
+    CHECK(!mt_channel_permits_tx(channel) && mt_channel_permits_station(channel));
+    CHECK(mt_channel_stage_station(channel,44) == MT_INVALID && calls == 1);
+
+    /* The boot path creates the secondary context with the same DEV/BSS/RLM
+     * commands exercised above. Start with that acknowledged state here. */
+    radio.session.station_context = radio.session.awdl_pending_address = 1;
+    runtime.firmware.send = send_command;
+    calls = 0;
+    request(MT_RADIO_AWDL, resume, sizeof resume, MT_INVALID);
+    memcpy(global, v2, sizeof global);
+    global[4] = 0;
+    request(MT_RADIO_ADDRESS, global, sizeof global, MT_INVALID);
+    request(MT_RADIO_ADDRESS, v1, sizeof v1, MT_INVALID);
+    CHECK(!calls && radio.session.awdl_pending_address);
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
+    CHECK(calls == 1 && !word(20) && !word(28) && word(44) == 149);
+    CHECK(radio.session.station_context && !radio.session.awdl_pending_address && !channel->monitor);
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
+    CHECK(calls == 1);
+    request(MT_RADIO_STOP, NULL, 0, MT_OK);
+    CHECK(!radio.session.station_context && !runtime.active);
+
+    reset();
+    channel->monitor = channel->primary = channel->center = channel->width = 0;
+    runtime.firmware.send = station_filter;
+    fail_at = 1;
+    CHECK(mt_channel_stage_station(channel,149) == MT_FW_PROTOCOL);
+    CHECK(calls == 1 && !channel->configured && !channel->primary && !channel->monitor);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -384,6 +441,7 @@ int main(void) {
     }
     rejected();
     awdl_switch(0, 0);
+    parked_station();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

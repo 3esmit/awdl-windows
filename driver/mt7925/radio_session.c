@@ -41,7 +41,8 @@ int mt_radio_config_valid(const mt_radio_config *c) {
 int mt_radio_stop(mt_radio_session *s) {
     if (!s || !s->attempted || !s->chip || !s->runtime) return MT_INVALID;
     if (s->stopped) return s->stop_error;
-    s->ready=0;s->station_context=0;s->channel.monitor=0;s->channel.configured=0;
+    s->ready=0;s->station_context=0;s->awdl_pending_address=0;
+    s->channel.monitor=0;s->channel.configured=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -67,18 +68,21 @@ static int live(mt_radio_session *s) {
     if (error && !r->active) {s->ready=0;s->station_context=0;if (!s->error) s->error=error;return error;}
     return error ? fail(s,error) : MT_OK;
 }
-int mt_radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
+static int create_station(mt_radio_session *);
+static int radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
     const uint8_t *bundle,uint32_t size,const mt_radio_config *c,
-    const mt_platform *platform,uint8_t *scratch,uint32_t capacity) {
+    const mt_platform *platform,uint8_t *scratch,uint32_t capacity,int station_first) {
     mt_fw_preflight check;
     mt_tx_policy validation;
     const uint8_t *ram;
+    uint8_t monitor_mac[6];
     uint32_t ps,rs;
     int error;
     if (!s || s->attempted || !chip || chip->attempted || !r || !r->prepared ||
         !r->data_prepared || !r->data_tx || !r->data_tx->prepared || r->active ||
         r->used || r->sealed || !mt_radio_config_valid(c) || !scratch || capacity<MT_CLC_SCRATCH)
         return MT_INVALID;
+    if (station_first && (c->width!=20 || c->primary!=c->center)) return MT_INVALID;
     error=mt_fw_preflight_bundle(bundle,size,&check);
     if (!error) error=mt_platform_policy(platform,0,c->cap_half_dbm,&validation);
     if (error) return error;
@@ -103,14 +107,28 @@ int mt_radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
     if (error) return fail(s,error);
     s->stage=8;error=mt_mac_initialize(r);
     if (error) return fail(s,error);
-    s->stage=9;error=mt_tx_initialize(r,&s->power,s->nic.bands&3u,c->alpha2,s->nic.mac,&s->tx);
+    for (uint32_t i=0;i<6;++i) monitor_mac[i]=s->nic.mac[i];
+    if (station_first) {
+        /* Keep the permanent address available for the station. AWDL can
+         * replace this locally administered placeholder before it starts. */
+        monitor_mac[0]|=2u;
+        monitor_mac[5]^=1u;
+    }
+    s->stage=9;error=mt_tx_initialize(r,&s->power,s->nic.bands&3u,c->alpha2,monitor_mac,&s->tx);
     if (error) return fail(s,error);
     s->stage=10;error=mt_channel_prepare(&s->channel,r,&s->domain,s->nic.bands&3u,
         s->clc.channel_config,c->alpha2,c->environment);
     if (!error) error=mt_channel_apply(&s->channel);
     if (error) return fail(s,error);
-    s->stage=11;error=mt_channel_monitor(&s->channel,c->primary,c->center,c->width);
-    if (!error) snapshot_rx(s,0);
+    s->stage=11;
+    if (station_first) {
+        error=mt_channel_stage_station(&s->channel,c->primary);
+        if (!error) error=create_station(s);
+        if (!error) {s->station_context=1;s->awdl_pending_address=1;}
+    } else {
+        error=mt_channel_monitor(&s->channel,c->primary,c->center,c->width);
+        if (!error) snapshot_rx(s,0);
+    }
     /* Fixed readback only after the existing RF/channel configuration succeeds.
      * Invalid/missing data follows the same STOP path as other MCU failures. */
     if (!error) error=mt_pcie_query_txpower(&r->mcu,&s->txpower);
@@ -118,6 +136,16 @@ int mt_radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
     if (error) return fail(s,error);
     s->stage=12;s->ready=1;
     return MT_OK;
+}
+int mt_radio_start(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
+    const uint8_t *bundle,uint32_t size,const mt_radio_config *c,
+    const mt_platform *platform,uint8_t *scratch,uint32_t capacity) {
+    return radio_start(s,chip,r,bundle,size,c,platform,scratch,capacity,0);
+}
+int mt_radio_start_station(mt_radio_session *s,mt_chip *chip,mt_mcu_runtime *r,
+    const uint8_t *bundle,uint32_t size,const mt_radio_config *c,
+    const mt_platform *platform,uint8_t *scratch,uint32_t capacity) {
+    return radio_start(s,chip,r,bundle,size,c,platform,scratch,capacity,1);
 }
 int mt_radio_service(mt_radio_session *s,uint32_t budget,uint32_t *consumed) {
     int error;
@@ -144,6 +172,7 @@ int mt_radio_set_awdl_enabled(mt_radio_session *s,uint32_t enabled) {
     int error=live(s);
     if (error) return error;
     if (!s->station_context || enabled>1) return MT_INVALID;
+    if (enabled && s->awdl_pending_address) return MT_INVALID;
     if (s->channel.monitor==enabled) return MT_OK;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
     if (enabled) {
@@ -151,6 +180,7 @@ int mt_radio_set_awdl_enabled(mt_radio_session *s,uint32_t enabled) {
     } else {
         error=mt_channel_monitor_stop(&s->channel);
     }
+    if (!error && enabled && !s->rx_snapshot[0].phase) snapshot_rx(s,0);
     return s->channel.fault ? fail(s,error) : error;
 }
 static int interface_command(mt_mcu_runtime *r,uint32_t id,const uint8_t *request,uint32_t size) {
@@ -173,7 +203,9 @@ static int create_station(mt_radio_session *s) {
     mt_mcu_runtime *r=s->runtime;
     uint8_t bss[36]={0};
     uint8_t rlm[20]={1,0,0,0,2,0,16,0};
-    int error=update_device(r,1,s->nic.mac);
+    int error;
+    if (!s->nic.nss || s->nic.nss>2) return MT_INVALID;
+    error=update_device(r,1,s->nic.mac);
     if (error) return error;
     bss[0]=1;bss[6]=32; /* BSS 1, BASIC TLV */
     bss[8]=1;bss[9]=1;bss[10]=1;bss[11]=255;
@@ -193,16 +225,16 @@ static int create_station(mt_radio_session *s) {
 static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     uint32_t i,any=0,different=0,permanent=0;
     int error;
-    if (!s || !mac || (mac[0]&1u) || (!shared && s->station_context)) return MT_INVALID;
+    if (!s || !mac || (mac[0]&1u) || (!shared && s->station_context) ||
+        (s->awdl_pending_address && !(mac[0]&2u))) return MT_INVALID;
     for (i=0;i<6;++i) {
         any|=mac[i];different|=mac[i]^s->nic.mac[i];permanent|=s->nic.mac[i];
     }
     if (!any || (shared && (!different || !permanent || (s->nic.mac[0]&1u)))) return MT_INVALID;
     error=live(s);
     if (error) return error;
-    if (!s->channel.monitor) return MT_INVALID;
-    if (shared && (s->channel.width!=20 || !s->nic.nss || s->nic.nss>2 ||
-        !mt_channel_permits_tx(&s->channel))) return MT_INVALID;
+    if (!s->channel.monitor && (!shared || !s->station_context || !s->awdl_pending_address)) return MT_INVALID;
+    if (shared && (!s->nic.nss || s->nic.nss>2 || !mt_channel_permits_station(&s->channel))) return MT_INVALID;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
     /* Free the permanent address on OMAC0 before reserving it for OMAC1.
      * No partially acknowledged setup may remain usable. */
@@ -211,7 +243,7 @@ static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
         error=create_station(s);
         if (!error) s->station_context=1;
     }
-    if (!error) snapshot_rx(s,1);
+    if (!error) {s->awdl_pending_address=0;snapshot_rx(s,1);}
     return error ? fail(s,error) : MT_OK;
 }
 int mt_radio_set_address(mt_radio_session *s,const uint8_t mac[6]) {

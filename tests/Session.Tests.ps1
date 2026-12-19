@@ -48,6 +48,9 @@ $DriverHash = $RadioHash = $DaemonHash = $installedDigest = 'a'*64
 $Bundle = 'mock'
 $Country = 'br'
 Assert-SessionInputs
+$StationFirst = $true
+Assert-Rejected { Assert-SessionInputs } '-StationFirst requires -StationContext'
+$StationFirst = $false
 $CheckAwdlPause = $true
 Assert-Rejected { Assert-SessionInputs } '-CheckAwdlPause requires -StationContext'
 $CheckAwdlPause = $false
@@ -179,6 +182,8 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
     $run.Daemon = New-FakeProcess 'daemon'
     $line = switch ($case) {
         'station' { $marker }
+        'station-first' { "$bootMarker" + [Environment]::NewLine + $marker }
+        'station-first-missing' { $marker }
         'pause' { "$pauseMarker" + [Environment]::NewLine + $marker }
         'pause-missing' { $marker }
         'station44' { $marker }
@@ -205,21 +210,23 @@ function Start-Sleep {
 }
 
 $marker = 'MT7925 station context ready (unassociated)'
+$bootMarker = 'MT7925 station booted with the AWDL monitor off'
 $pauseMarker = 'MT7925 AWDL monitor paused and resumed on the same station channel'
 $profileResult = @($marker,'MT7925 router check matched beacons=25',
     'MT7925 router profile interval=100 dtim=2 dbm=-55 privacy=1 rsn=1 group=ccmp pairwise-ccmp=1 psk=1 sae=0 pmf-capable=1 pmf-required=1') -join [Environment]::NewLine
 $RestartAfterCleanStop = $false
 $Seconds = 60
 $initialSsid = $env:AWDL_ROUTER_SSID
-foreach ($case in 'default','station','pause','pause-missing','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface','router','unseen','absent-report','launch-error','match44','match149','match36','match-error') {
+foreach ($case in 'default','station','station-first','station-first-missing','pause','pause-missing','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface','router','unseen','absent-report','launch-error','match44','match149','match36','match-error') {
     $Channel = switch ($case) { 'station149' { '149' } 'station44' { '44' } 'monitor44' { '44' } default { '6' } }
     $StationContext = $case -notin 'default','monitor44'
+    $StationFirst = $case -in 'station-first','station-first-missing'
     $CheckAwdlPause = $case -in 'pause','pause-missing'
     $Match5GHz = $case -like 'match*'
     $beaconChannel = switch ($case) { 'match44' { '44' } 'match149' { '149' } 'match36' { '36' } 'match-error' { '44' } }
     $expectedChannel = if ($case -in 'match44','match149') { $beaconChannel } else { $Channel }
     $RouterSsid = if ($Match5GHz -or $case -in 'router','unseen','absent-report','launch-error') { 'Home 5G "office" & test' }
-    $expected = $case -in 'default','station','pause','station44','station149','monitor44','delayed','router','unseen','absent-report','match44','match149','match36'
+    $expected = $case -in 'default','station','station-first','pause','station44','station149','monitor44','delayed','router','unseen','absent-report','match44','match149','match36'
     $run = @{ Polls=0; Ready=$null; Station=$false }
     $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
     try {
@@ -256,6 +263,7 @@ foreach ($case in 'default','station','pause','pause-missing','station44','stati
         }
         if (!$RouterSsid -and $run.Router) { throw 'Unexpected router output' }
         if ($run.Args -cnotcontains '--fixed-channel' -or ($run.Args -ccontains '--station-context') -ne $StationContext -or
+            ($run.Args -ccontains '--station-first') -ne $StationFirst -or
             ($run.Args -ccontains '--check-awdl-pause') -ne $CheckAwdlPause) {
             throw "Wrong radio arguments in $case"
         }

@@ -96,6 +96,7 @@ template<class Driver> class Bridge {
   bool fixed_channel_;
   bool station_context_;
   bool check_awdl_pause_;
+  bool station_first_;
   std::ostream& events_;
   std::array<uint8_t,6> source_{}, bssid_{};
   bool identity_=false;
@@ -111,6 +112,14 @@ template<class Driver> class Bridge {
     if(!r.ready || r.error || r.stop_error)throw std::runtime_error(
       "radio not ready: stage="+std::to_string(r.stage)+" result="+std::to_string(r.result)+
       " error="+std::to_string(r.error)+" stop_error="+std::to_string(r.stop_error));
+  }
+  bool fixed_geometry(const Reply& r) const {
+    return r.primary==primary_ && r.center==primary_ && r.width==20;
+  }
+  void station_prepared(const Reply& r) const {
+    if(r.result || r.ready || !r.attempted || r.stopped || r.error || r.stop_error ||
+        !r.published || r.quiescent || r.stage!=12 || !fixed_geometry(r))
+      throw std::runtime_error("MT7925 station did not start with the monitor disabled");
   }
   Reply retry(uint32_t op,const Bytes& input,int32_t pending) {
     const auto until=std::chrono::steady_clock::now()+budget_;
@@ -128,12 +137,10 @@ template<class Driver> class Bridge {
     // published its source address or queued a transmit in this trial.
     std::lock_guard lock(io_);
     const auto paused=driver_.call(AwdlMonitor,awdl_monitor_request(false));
-    if(paused.result || paused.ready || paused.stopped || paused.error || paused.stop_error ||
-        !paused.published || paused.quiescent || paused.primary!=primary_ || paused.center!=primary_ || paused.width!=20)
-      throw std::runtime_error("MT7925 AWDL monitor pause failed");
+    station_prepared(paused);
     const auto resumed=driver_.call(AwdlMonitor,awdl_monitor_request(true));
     healthy(resumed);
-    if(resumed.result || resumed.primary!=primary_ || resumed.center!=primary_ || resumed.width!=20)
+    if(resumed.result || !fixed_geometry(resumed))
       throw std::runtime_error("MT7925 AWDL monitor resume failed");
     events_<<"MT7925 AWDL monitor paused and resumed on the same station channel"<<std::endl;
   }
@@ -141,18 +148,22 @@ public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
          FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr,
-         Bytes router_ssid={},bool check_awdl_pause=false):
+         Bytes router_ssid={},bool check_awdl_pause=false,bool station_first=false):
     driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),
-    check_awdl_pause_(check_awdl_pause),events_(events),
+    check_awdl_pause_(check_awdl_pause),station_first_(station_first),events_(events),
     stopping_(std::move(stopping)),budget_(budget),capture_(capture),router_(std::move(router_ssid)){
     if(station_context_ && !fixed_channel_)throw std::runtime_error("--station-context requires --fixed-channel");
     if(router_.enabled() && !station_context_)throw std::runtime_error("--check-router requires --station-context");
     if(check_awdl_pause_ && !station_context_)throw std::runtime_error("--check-awdl-pause requires --station-context");
+    if(station_first_ && !station_context_)throw std::runtime_error("--station-first requires --station-context");
   }
   Reply start(const Bytes& request) {
-    auto r=call(Start,request);healthy(r);
-    if(r.result || r.primary!=primary_ || r.center!=primary_ || r.width!=20)
-      throw std::runtime_error("unexpected start result");
+    auto r=call(station_first_?StartStation:Start,request);
+    if(station_first_)station_prepared(r);
+    else {
+      healthy(r);
+      if(r.result || !fixed_geometry(r))throw std::runtime_error("unexpected start result");
+    }
     return r;
   }
   // Called once between START and serve, before the daemon or the station can
@@ -160,7 +171,7 @@ public:
   // A same-channel check still needs a fresh beacon after firmware setup.
   struct ChannelChoice {uint32_t router,awdl;};
   template<class Clock> ChannelChoice match_router_channel(Clock now) {
-    if(identity_ || !router_.enabled() || primary_!=6)
+    if(station_first_ || identity_ || !router_.enabled() || primary_!=6)
       throw std::runtime_error("router channel selection requires an idle station with channel 6 fallback");
     auto tune=[&](uint32_t ch) {
       if(stopping_())throw StopRequested();
@@ -215,9 +226,17 @@ public:
   void command(const radio_link_header& h,std::span<const uint8_t> p) {
     if(length(h)!=p.size())throw std::runtime_error("short radio-link command");
     if(h.type==RADIO_LINK_SET_ADDRESS) {
-      const auto reply=retry(Address,address_request(p,station_context_),-3);
+      const auto request=address_request(p,station_context_);
+      Reply reply;
+      if(station_first_ && !identity_) {
+        if(stopping_())throw StopRequested();
+        station_prepared(call(Address,request));
+        reply=call(AwdlMonitor,awdl_monitor_request(true));
+        healthy(reply);
+        if(reply.result)throw std::runtime_error("MT7925 could not attach AWDL to the station");
+      } else reply=retry(Address,request,-3);
       if(station_context_) {
-        if(reply.primary!=primary_ || reply.center!=primary_ || reply.width!=20)
+        if(!fixed_geometry(reply))
           throw std::runtime_error("station channel differs from the fixed AWDL channel");
         if(check_awdl_pause_ && !identity_)check_monitor_transition();
         events_<<"MT7925 station context ready (unassociated)"<<std::endl;
@@ -231,6 +250,10 @@ public:
       const uint32_t ch=p[0];
       if(!ch || ch>165)throw std::runtime_error("invalid channel");
       if(fixed_channel_ && ch!=primary_)throw std::runtime_error("trial channel is fixed; channel change refused");
+      if(station_first_ && !identity_) {
+        station_prepared(call(Channel,channel_request(ch,ch,20)));
+        return;
+      }
       auto r=retry(Channel,channel_request(ch,ch,20),-3);
       if(r.primary!=ch || r.center!=ch || r.width!=20)throw std::runtime_error("channel was not applied");
       if(!fixed_channel_)primary_=ch;
@@ -247,14 +270,18 @@ public:
     }
   }
   Bytes poll(bool* consumed_record=nullptr) {
-    ++rx_.poll_calls;
     // An address acknowledgement can arrive between POLL and classification.
     // Only count reads begun after the station was published.
     bool check_station=false;
-    if(router_.enabled()) {
+    if(station_first_ || router_.enabled()) {
       std::lock_guard lock(policy_);
+      if(station_first_ && !identity_) {
+        if(consumed_record) *consumed_record=false;
+        return {};
+      }
       check_station=identity_;
     }
+    ++rx_.poll_calls;
     auto r=call(Poll);healthy(r);
     if(consumed_record) *consumed_record=!r.record.empty() || r.result==-1;
     // With a fixed valid POLL envelope and full-sized buffers, INVALID while

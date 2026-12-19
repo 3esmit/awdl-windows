@@ -11,7 +11,7 @@
 namespace mt7925 {
 using Bytes=std::vector<uint8_t>;
 constexpr uint32_t Start=0x805,Status=0x806,Channel=0x807,Tx=0x808,Poll=0x809,Stop=0x80a,Address=0x80b;
-constexpr uint32_t AwdlMonitor=0x80d;
+constexpr uint32_t AwdlMonitor=0x80d,StartStation=0x80e;
 constexpr size_t ReplyBytes=96,PollBytes=16501;
 inline uint32_t le16(std::span<const uint8_t> p,size_t n) {
   if(n>p.size() || p.size()-n<2) throw std::runtime_error("short u16");

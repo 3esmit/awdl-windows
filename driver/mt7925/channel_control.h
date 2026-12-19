@@ -20,6 +20,10 @@ MT_API int mt_channel_prepare(mt_channel_control *,mt_mcu_runtime *,const mt_reg
     uint32_t bands,uint32_t clc_config,const uint8_t alpha2[2],uint32_t environment);
 /* Fixed domain + RTS initialization, one attempt; requires MAC/power/data RX. */
 MT_API int mt_channel_apply(mt_channel_control *);
+/* Stage a fixed 20 MHz station channel and normal receive filter without
+ * enabling the sniffer. The caller still sends the station BSS/RLM commands. */
+MT_API int mt_channel_stage_station(mt_channel_control *,uint32_t primary);
+MT_API int mt_channel_permits_station(const mt_channel_control *);
 /* Enable/configure sniffer and RX filter, or switch an enabled sniffer.
  * Width 20/40/80, explicit primary and center; all occupied spectrum is checked.
  * Restricted channels may be listened to; TX eligibility is checked separately.

@@ -148,6 +148,24 @@ static int set_monitor_filter(mt_channel_control *c,int monitor) {
     put32(filter+12,monitor ? 0x80000060u : 0x80000000u);
     return command(c,8,filter,sizeof(filter));
 }
+static int permits_active_use(const mt_channel_control *c,uint32_t primary,uint32_t center,uint32_t width) {
+    uint32_t flags;
+    if (!live(c) || !c->configured || !geometry(c,primary,center,width,&flags)) return 0;
+    if ((flags&~0x03fff9ffu) || (flags&0x1f1u)) return 0; /* OFDM, DFS, PTP/PTMP, no-IR */
+    if ((flags&4u) && c->environment!=2) return 0;
+    if ((flags&8u) && c->environment!=1) return 0;
+    return 1;
+}
+int mt_channel_stage_station(mt_channel_control *c,uint32_t primary) {
+    int error;
+    if (!permits_active_use(c,primary,primary,20) || c->monitor || c->primary) return MT_INVALID;
+    error=set_monitor_filter(c,0);
+    if (!error) {c->primary=primary;c->center=primary;c->width=20;}
+    return error;
+}
+int mt_channel_permits_station(const mt_channel_control *c) {
+    return c && c->width==20 && permits_active_use(c,c->primary,c->center,c->width);
+}
 int mt_channel_monitor(mt_channel_control *c,uint32_t primary,uint32_t center,uint32_t width) {
     static const uint8_t enable[12]={0,0,0,0,0,0,8,0,1,0,0,0};
     uint8_t config[20];
@@ -177,11 +195,5 @@ int mt_channel_monitor_stop(mt_channel_control *c) {
     return error;
 }
 int mt_channel_permits_tx(const mt_channel_control *c) {
-    uint32_t flags;
-    if (!live(c) || !c->monitor || !c->configured ||
-        !geometry(c,c->primary,c->center,c->width,&flags)) return 0;
-    if ((flags&~0x03fff9ffu) || (flags&0x1f1u)) return 0; /* OFDM, DFS, PTP/PTMP, no-IR */
-    if ((flags&4u) && c->environment!=2) return 0;
-    if ((flags&8u) && c->environment!=1) return 0;
-    return 1;
+    return c && c->monitor && permits_active_use(c,c->primary,c->center,c->width);
 }

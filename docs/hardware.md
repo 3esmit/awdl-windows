@@ -26,6 +26,8 @@ After allocating the second interface, the driver sends a separate [radio link m
 
 With the matching experimental driver and helper, add `-CheckAwdlPause` to a bounded `-StationContext` session to test pausing and resuming the AWDL monitor on the same channel. The driver waits for an empty transmit queue before disabling the sniffer and restoring the station receive filter. It keeps the station context and DMA generation alive. The helper requests a resume before publishing AWDL readiness. The result is logged in `radio.err`. A failed firmware transition or a closed device handle still takes the full shutdown path. This transition and router association have yet to be verified on hardware.
 
+With `-StationContext -StationFirst` and a fixed `-Channel`, the experimental driver uses the card’s permanent address for an unassociated station before enabling the AWDL monitor. It applies the normal receive filter and configures the station’s BSS and 20 MHz channel. The first AWDL client programs its local address and then enables the monitor on that same channel. Its receive loop waits for that transition. `-StationFirst` requires a known channel and cannot be combined with `-Match5GHz`. The offline tests cover the fixed-channel and monitor-attachment logic. Firmware startup in this order still needs a hardware test.
+
 ### Offline verification
 
 With Python 3.11 and Clang on the path, run these from the repository root.

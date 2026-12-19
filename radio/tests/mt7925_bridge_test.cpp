@@ -21,10 +21,17 @@ struct Fake {
   Bytes own;int address_pending=0,address_calls=0;bool reject_address=false;
   bool station_context=false;Bytes last_address;
   int monitor_calls=0,reject_monitor_at=0;
+  int station_starts=0;
+  bool parked=false;
   uint32_t address_width=20;
   std::vector<uint32_t> tx_channels;
   Reply call(uint32_t op,std::span<const uint8_t> input={}) {
     auto p=wire_reply();
+    if(op==StartStation) {
+      if(!station_context || parked)throw std::runtime_error("unexpected station boot");
+      ++station_starts;
+      parked=true;
+    }
     if(op==Address) {
       ++address_calls;
       put32(p,52,address_width);
@@ -39,13 +46,13 @@ struct Fake {
     }
     if(op==AwdlMonitor) {
       ++monitor_calls;
-      const bool resume=monitor_calls==2;
+      const bool resume=station_starts || monitor_calls==2;
       const auto expected=awdl_monitor_request(resume);
       if(!station_context || own.empty() || monitor_calls>2 ||
           !std::equal(input.begin(),input.end(),expected.begin(),expected.end()))
         throw std::runtime_error("bad AWDL monitor request");
-      if(!resume || reject_monitor_at==monitor_calls)put32(p,20,0);
       if(reject_monitor_at==monitor_calls)put32(p,8,uint32_t(-1));
+      else parked=!resume;
     }
     if(op==Channel) {
       if(forever || pending>0) {put32(p,8,uint32_t(-3));if(!needs_poll)--pending;}
@@ -62,6 +69,7 @@ struct Fake {
       else {auto r=std::move(receive.front());receive.pop_front();put32(p,92,uint32_t(r.size()));p.insert(p.end(),r.begin(),r.end());}
     }
     put32(p,44,channel);put32(p,48,channel);
+    if(parked)put32(p,20,0);
     if(fault){put32(p,20,0);put32(p,12,uint32_t(-1));}
     return decode(p,op);
   }
@@ -162,6 +170,38 @@ void station_tests(){
       check(trial.monitor_calls==2 && trial.channel==149,"probe runs once at the fixed channel");
       check(log.str().starts_with("MT7925 AWDL monitor paused and resumed on the same station channel\n"),
             "only a completed transition is reported");
+    }
+  }
+}
+void station_first_tests() {
+  const Bytes mac(address.begin(),address.end());
+  const auto running=[]{return false;};
+  const std::chrono::milliseconds budget{200};
+  for(unsigned failure:{0u,1u,2u}) {
+    Fake trial;trial.station_context=true;trial.channel=149;
+    trial.reject_address=failure==1;
+    trial.reject_monitor_at=failure==2?1:0;
+    std::ostringstream log;
+    Bridge bridge(trial,149,running,budget,true,nullptr,true,log,{},false,true);
+    check(!bridge.start({}).ready && trial.station_starts==1 && trial.parked,
+          "station boot leaves the AWDL monitor disabled");
+    bool consumed=true;
+    check(bridge.poll(&consumed).empty() && !consumed && !trial.polls,"parked station does not poll for AWDL");
+    command(bridge,RADIO_LINK_SET_CHANNEL,{149});
+    rejects([&]{command(bridge,RADIO_LINK_SET_CHANNEL,{44});},"parked station refuses off-channel AWDL");
+    rejects([&]{command(bridge,RADIO_LINK_TX,packet());},"cannot send without AWDL address/resume");
+    check(!trial.monitor_calls && !trial.tx_count,"starting a station does not use monitor I/O");
+    if(failure) {
+      rejects([&]{command(bridge,RADIO_LINK_SET_ADDRESS,mac);},"failed AWDL attach surfaces");
+      check(trial.parked && log.str().empty() && trial.monitor_calls==(failure==2?1:0),
+            "failed attach cannot publish the AWDL client");
+      check(bridge.poll().empty() && !trial.polls,"failed attach leaves AWDL receive disabled");
+    } else {
+      command(bridge,RADIO_LINK_SET_ADDRESS,mac);
+      check(!trial.parked && trial.monitor_calls==1 && trial.channel==149 && trial.own==mac,
+            "client address is set before starting AWDL on the same channel");
+      command(bridge,RADIO_LINK_TX,packet());
+      check(trial.tx_count==1 && bridge.poll().empty() && trial.polls==1,"attached AWDL sends and polls");
     }
   }
 }
@@ -631,6 +671,7 @@ int main(){
   try {
     std::puts("codec");codec_tests();std::puts("bridge");bridge_tests();
     std::puts("station context");station_tests();
+    std::puts("station first");station_first_tests();
     std::puts("selected router");router_tests();
     std::puts("hash");hash_tests();std::puts("pipe");pipe_tests();std::puts("stop");stop_tests();
     std::puts("capture");capture_tests();
