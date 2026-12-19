@@ -36,7 +36,7 @@ int wmain(int argc,wchar_t** argv) {
     std::cout<<"MT7925 native radio-link v3 backend (experimental)\n"
       "--run --firmware DIR --country XX --channel N --power-half-dbm N\n"
       "--run --managed-station --channel 44|149 [--seconds N]\n"
-      "--watch-windows-station --seconds 1..600\n"
+      "--watch-windows-station --seconds 1..600 [--stop-file PATH]\n"
       "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel (bounded trial). Legacy OFDM, 20 MHz.\n"
       "--station-context requires --fixed-channel, --seconds and a v2 driver. Adds an unassociated station beside the monitor.\n"
       "--check-router requires --station-context and AWDL_ROUTER_SSID. Only checks for matching beacons, never joins.\n"
@@ -51,14 +51,20 @@ int wmain(int argc,wchar_t** argv) {
   }
   try {
     if(std::wstring(argv[1])==L"--watch-windows-station") {
-      if(argc!=4 || std::wstring(argv[2])!=L"--seconds")
-        throw std::runtime_error("--watch-windows-station requires only --seconds 1..600");
+      if((argc!=4 && argc!=6) || std::wstring(argv[2])!=L"--seconds" ||
+          (argc==6 && std::wstring(argv[4])!=L"--stop-file"))
+        throw std::runtime_error("--watch-windows-station requires --seconds 1..600 and optionally --stop-file");
       const int seconds=number(argv[3]);
       if(seconds<1 || seconds>600)
-        throw std::runtime_error("--watch-windows-station requires only --seconds 1..600");
+        throw std::runtime_error("--watch-windows-station requires --seconds 1..600");
+      const std::filesystem::path stop_file=argc==6 ? std::filesystem::path(argv[5]) : std::filesystem::path{};
+      if(argc==6 && (!stop_file.is_absolute() || mt7925::stop_file_present(stop_file)))
+        throw std::runtime_error("stop file requires an absent absolute path");
       if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
       const auto deadline=GetTickCount64()+uint64_t(seconds)*1000;
-      mt7925::watch_station([deadline]{return stop_requested.load() || GetTickCount64()>=deadline;},std::cerr);
+      mt7925::watch_station([deadline,stop_file]{
+        return stop_requested.load() || GetTickCount64()>=deadline || mt7925::stop_file_present(stop_file);
+      },std::cerr);
       return 0;
     }
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};

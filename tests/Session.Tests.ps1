@@ -19,7 +19,8 @@ foreach ($invalid in '36','0','149 -v','-1') {
     throw "Unexpected AWDL channel accepted: $invalid"
 }
 foreach ($name in 'Assert-SessionInputs','Get-SessionCard','Get-ReadyInterface',
-        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Get-RouterReport','Start-TimedSession') {
+        'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Get-RouterReport',
+        'Test-StationWatcher','Assert-RadioAvailable','New-DockEvent','Start-TimedSession','Start-DockSession') {
     $node = $tree.Find({param($part)
         $part -is [Management.Automation.Language.FunctionDefinitionAst] -and $part.Name -eq $name
     }, $false)
@@ -38,7 +39,11 @@ function Assert-Rejected([scriptblock]$Operation, $Reason) {
 # None of these stand-ins call the actual Windows providers.
 function Get-PnpDevice { $devices }
 function Get-PnpDeviceProperty { [pscustomobject]@{ Data=$bindingName } }
-function Get-CimInstance { [pscustomobject]@{ Started=$true; PathName='test' } }
+function Get-CimInstance($ClassName,$Filter) {
+    if ($ClassName -eq 'Win32_Process') { return $watcherDetails }
+    [pscustomobject]@{ Started=$true; PathName='test' }
+}
+function Get-Process { $helperProcesses }
 function Get-FileHash { [pscustomobject]@{ Hash=$installedDigest } }
 function Get-SessionAdapters {
     if ($case -eq 'adapter-error') { throw 'adapter failure' }
@@ -51,6 +56,51 @@ $ManagedStation = $false
 $Bundle = 'mock'
 $Country = 'br'
 Assert-SessionInputs
+$Action = 'Dock'
+Assert-Rejected { Assert-SessionInputs } '-Action Dock requires -ManagedStation'
+$Action = 'Start'
+$watcherDetails = [pscustomobject]@{
+    CommandLine='"C:\Trial\winawdl_mt7925.exe" --watch-windows-station --seconds 600'
+    ExecutablePath='C:\Trial\winawdl_mt7925.exe'
+}
+$helperProcesses = @([pscustomobject]@{ ProcessName='winawdl_mt7925'; Id=5; HasExited=$false })
+Assert-Rejected { Assert-RadioAvailable } 'An AWDL helper'
+$ManagedStation = $true
+Assert-RadioAvailable
+$installedDigest = 'b'*64
+Assert-Rejected { Assert-RadioAvailable } 'An AWDL helper'
+$installedDigest = $RadioHash
+$watcherDetails.CommandLine += ' --run'
+Assert-Rejected { Assert-RadioAvailable } 'An AWDL helper'
+$Action = 'Dock'
+Assert-Rejected { Assert-RadioAvailable } 'An AWDL helper'
+Assert-RadioAvailable $helperProcesses[0]
+$helperProcesses = @()
+$Action = 'Start'
+$ManagedStation = $false
+
+# Use random event names so this exercises Windows synchronization without
+# sending requests to an installed controller.
+$prefix = 'Local\RustyFiles.MT7925.Test.' + [guid]::NewGuid().ToString('N')
+$signal = New-DockEvent 'Attach' 'AutoReset' $true $prefix
+try {
+    $modify = [Security.AccessControl.EventWaitHandleRights]::Modify
+    $peer = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [Threading.EventWaitHandle]::OpenExisting("$prefix.Attach",$modify)
+    } else { [Threading.EventWaitHandleAcl]::OpenExisting("$prefix.Attach",$modify) }
+    try {
+        $null = $peer.Set()
+        if (!$signal.WaitOne(0) -or $signal.WaitOne(0)) { throw 'Invalid auto-reset command event' }
+    } finally { $peer.Dispose() }
+    try {
+        (New-DockEvent 'Attach' 'AutoReset' $true $prefix).Dispose()
+        throw 'A second controller adopted the existing event.'
+    } catch {
+        if ($_.Exception.InnerException -isnot [UnauthorizedAccessException] -and
+            $_.Exception.Message -notlike '*already exists*') { throw }
+    }
+} finally { $signal.Dispose() }
+
 $StationFirst = $true
 Assert-Rejected { Assert-SessionInputs } '-StationFirst requires -StationContext'
 $StationFirst = $false
@@ -329,3 +379,63 @@ foreach ($case in 'default','managed','managed-missing','station','station-first
     }
 }
 Write-Output 'Session preflight, station context, interface, shutdown and restart guard tests passed.'
+
+# Simulate two attach and detach requests while the single WLAN observer
+# stays alive. A mocked process never opens an adapter.
+function New-DockEvent($Role, $Mode, $AllowSignal) {
+    $event = [pscustomobject]@{ Role=$Role; Pending=$false; Disposed=$false }
+    $event | Add-Member ScriptMethod 'WaitOne' {
+        if ($this.Role -eq 'Attach') { return $dock.Attempts -lt 2 }
+        $signal = $this.Pending
+        $this.Pending = $false
+        return $signal
+    }
+    $event | Add-Member ScriptMethod 'Set' { $this.Pending = $true; return $true }
+    $event | Add-Member ScriptMethod 'Reset' { $this.Pending = $false; return $true }
+    $event | Add-Member ScriptMethod 'Dispose' { $this.Disposed = $true }
+    $dock[$Role] = $event
+    return $event
+}
+function Start-Process($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru,
+    $RedirectStandardOutput, $RedirectStandardError) {
+    if ($FilePath -ne "$WorkingDirectory\winawdl_mt7925.exe" -or $ArgumentList[0] -ne '--watch-windows-station' -or
+        $ArgumentList -contains '--managed-station' -or $dock.Watcher) { throw 'Expected one independent WLAN observer' }
+    $dock.Folder = $WorkingDirectory
+    $proc = New-FakeProcess 'watcher'
+    $proc | Add-Member NoteProperty HasExited $false
+    $proc | Add-Member NoteProperty Handle 1
+    $proc | Add-Member ScriptMethod 'Dispose' { $dock.Disposed = $true }
+    $dock.Watcher = $proc
+    return $proc
+}
+function Start-TimedSession($Source, $Device, $OwnedWatcher, $Duration, $StopRequested) {
+    if ($OwnedWatcher -ne $dock.Watcher -or $OwnedWatcher.Waited -or !$dock.Active.Pending -or $Duration -lt 1) {
+        throw 'Expected a live WLAN observer across AirDrop sessions'
+    }
+    $dock.Attempts++
+    $dock.Detach.Pending = $true
+    if (!(& $StopRequested)) { throw 'No stop requested for the active AirDrop session' }
+    if ($dock.Attempts -eq 2) { $OwnedWatcher.HasExited = $true }
+}
+
+$dock = @{ Attempts=0 }
+$Seconds = 10
+$root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
+try {
+    [IO.File]::WriteAllText("$root\winawdl_mt7925.exe",'mock')
+    $RadioHash = $installedDigest = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath "$root\winawdl_mt7925.exe").Hash
+    Start-DockSession $root $device | Out-Null
+    if ($dock.Attempts -ne 2 -or !$dock.Watcher.Waited -or !$dock.Disposed -or
+        !$dock.Active.Disposed -or !$dock.Attach.Disposed -or !$dock.Detach.Disposed -or
+        [IO.File]::Exists("$($dock.Folder)\winawdl_mt7925.exe")) {
+        throw 'Dock did not independently clean up the AirDrop sessions and WLAN observer'
+    }
+} finally {
+    foreach ($folder in [IO.Directory]::GetDirectories($root)) {
+        foreach ($file in 'stop','winawdl_mt7925.exe') { [IO.File]::Delete((Join-Path $folder $file)) }
+        [IO.Directory]::Delete($folder)
+    }
+    [IO.File]::Delete("$root\winawdl_mt7925.exe")
+    [IO.Directory]::Delete($root)
+}
+Write-Output 'Dock attach, detach and independent WLAN observer lifetime tests passed.'

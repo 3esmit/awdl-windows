@@ -1,7 +1,7 @@
 # Standalone, bounded AWDL session. See docs/session.md for the prerequisites.
 [CmdletBinding()]
 param(
-    [ValidateSet('Check','Start','Stop')][string] $Action = 'Check',
+    [ValidateSet('Check','Start','Stop','Dock')][string] $Action = 'Check',
     [string] $Bundle,
     [string] $Country,
     [string] $RadioHash,
@@ -34,6 +34,7 @@ if ($ManagedStation) {
 }
 
 function Assert-SessionInputs {
+    if ($Action -eq 'Dock' -and !$ManagedStation) { throw '-Action Dock requires -ManagedStation.' }
     if ($ManagedStation) {
         if ($Channel -eq '6' -or $Country -or $RestartAfterCleanStop -or $StationContext -or
             $StationFirst -or $CheckAwdlPause -or $RouterSsid -or $Match5GHz) {
@@ -116,8 +117,22 @@ function Get-SessionAdapters {
     }
 }
 
-function Assert-RadioAvailable {
-    if ((Get-Process | Where-Object ProcessName -in 'awdld','winawdl_mt7925') -or (Get-SessionAdapters)) {
+function Test-StationWatcher($Process, $OwnedWatcher) {
+    if (!$ManagedStation -or $Process.ProcessName -ne 'winawdl_mt7925') { return $false }
+    if ($OwnedWatcher) { return !$OwnedWatcher.HasExited -and $OwnedWatcher.Id -eq $Process.Id }
+    if ($Action -eq 'Dock') { return $false }
+    $details = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($Process.Id)"
+    # Permit the documented standalone observer after verifying its executable.
+    # The dock's own observer has a retained handle and uses a private stop file.
+    $watchCommand = '\A(?:"[^"]+"|\S+)\s+--watch-windows-station\s+--seconds\s+(600|[1-5]\d\d|[1-9]\d?)\s*\z'
+    return $details.CommandLine -cmatch $watchCommand -and $details.ExecutablePath -and
+        (Get-FileHash -LiteralPath $details.ExecutablePath -Algorithm SHA256).Hash -eq $RadioHash
+}
+
+function Assert-RadioAvailable($OwnedWatcher = $null) {
+    $helpers = @(Get-Process -Name 'awdld','winawdl_mt7925' -ErrorAction SilentlyContinue |
+        Where-Object { !(Test-StationWatcher $_ $OwnedWatcher) })
+    if ($helpers.Count -or (Get-SessionAdapters)) {
         throw 'An AWDL helper or virtual adapter already exists. Stop its owner first.'
     }
 }
@@ -236,7 +251,8 @@ function Get-RouterReport($Folder, $FixedChannel) {
     "Router check on channel $FixedChannel ($($fields[2].Value) beacons). $finding No connection attempted."
 }
 
-function Start-TimedSession($Source, $Device) {
+function Start-TimedSession($Source, $Device, $OwnedWatcher = $null, [int] $Duration = $Seconds,
+    [scriptblock] $StopRequested = $null) {
     # Invalidate the previous clean stop before issuing any command to the card.
     $token = [guid]::NewGuid().ToString('N')
     $folder = (New-Item -Path "$root\$token" -ItemType Directory).FullName
@@ -246,7 +262,7 @@ function Start-TimedSession($Source, $Device) {
     try {
         foreach ($file in $digests.Keys) { [IO.File]::Copy("$Source\$file", "$folder\$file") }
         Assert-BundleFiles $folder
-        Assert-RadioAvailable
+        Assert-RadioAvailable $OwnedWatcher
         if ((Get-SessionCard) -ne $Device) { throw 'The radio device changed.' }
         if ($RestartAfterCleanStop) { Assert-RestartAllowed (Get-LastSession) $Device }
         [IO.File]::WriteAllText("$root\current", $token)
@@ -258,7 +274,7 @@ function Start-TimedSession($Source, $Device) {
             if ((Get-SessionCard) -ne $Device) { throw 'The device changed after restart.' }
         }
         $process = @{ WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true }
-        $argsRadio = @('--run','--channel',$Channel,'--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+        $argsRadio = @('--run','--channel',$Channel,'--seconds',$Duration,'--stop-file',('"' + $folder + '\stop"'))
         if ($ManagedStation) { $argsRadio += '--managed-station' }
         else {
             $argsRadio += @('--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
@@ -282,7 +298,8 @@ function Start-TimedSession($Source, $Device) {
         }
         # PowerShell 5.1 needs a retained handle to report a redirected process's exit code.
         $null = $radio.Handle
-        while ($timer.Elapsed.TotalSeconds -lt $Seconds -and ![IO.File]::Exists("$folder\stop")) {
+        while ($timer.Elapsed.TotalSeconds -lt $Duration -and ![IO.File]::Exists("$folder\stop") -and
+            (!$StopRequested -or !(& $StopRequested))) {
             if ($radio.HasExited -or ($daemon -and $daemon.HasExited)) { throw 'AWDL helper exited unexpectedly.' }
             if (!$daemon) {
                 if ($timer.Elapsed.TotalSeconds -gt 65) { throw 'Radio startup timed out.' }
@@ -336,10 +353,82 @@ function Start-TimedSession($Source, $Device) {
     if ($RouterSsid) { Get-RouterReport $folder $fixed }
 }
 
+function New-DockEvent($Role, $Mode, [bool] $AllowSignal, [string] $Prefix = 'Local\RustyFiles.MT7925.v1') {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $rights = if ($AllowSignal) { '0x100002' } else { '0x100000' }
+    $security = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    # Only the current account can request a radio transition. The public
+    # events carry no file paths, network parameters or arbitrary commands.
+    $security.SetSecurityDescriptorSddlForm("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;$rights;;;$sid)")
+    $created = $false
+    $event = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [Threading.EventWaitHandle]::new($false, $Mode, "$Prefix.$Role", [ref]$created, $security)
+    } else {
+        [Threading.EventWaitHandleAcl]::Create($false, $Mode, "$Prefix.$Role", [ref]$created, $security)
+    }
+    if (!$created) {
+        $event.Dispose()
+        throw 'The dock radio endpoint already exists.'
+    }
+    return $event
+}
+
+function Start-DockSession($Source, $Device) {
+    $folder = (New-Item -Path "$root\wlan-$([guid]::NewGuid().ToString('N'))" -ItemType Directory).FullName
+    $watcher = $attach = $detach = $active = $null
+    try {
+        $helper = "$folder\winawdl_mt7925.exe"
+        [IO.File]::Copy("$Source\winawdl_mt7925.exe", $helper)
+        if ((Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash -ne $RadioHash) { throw 'The staged watcher digest changed.' }
+        if ((Get-SessionCard) -ne $Device) { throw 'The radio device changed before the watcher started.' }
+        $attach = New-DockEvent 'Attach' 'AutoReset' $true
+        $detach = New-DockEvent 'Detach' 'AutoReset' $true
+        $active = New-DockEvent 'Active' 'ManualReset' $false
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $start = @{ FilePath=$helper; WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true
+            ArgumentList=@('--watch-windows-station','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+            RedirectStandardOutput="$folder\watcher.log"; RedirectStandardError="$folder\watcher.err" }
+        $watcher = Start-Process @start
+        $null = $watcher.Handle
+        Write-Output "Dock radio controls enabled for up to $Seconds seconds."
+        while (!$watcher.HasExited -and $clock.Elapsed.TotalSeconds -lt $Seconds) {
+            if (!$attach.WaitOne(250)) { continue }
+            # A stop delivered before any radio command cancels this attempt.
+            if ($detach.WaitOne(0)) { continue }
+            $remaining = [int][Math]::Floor($Seconds - $clock.Elapsed.TotalSeconds)
+            if ($remaining -lt 1 -or $watcher.HasExited) { break }
+            $null = $active.Set()
+            try {
+                Start-TimedSession $Source $Device $watcher $remaining {
+                    $detach.WaitOne(0) -or $watcher.HasExited
+                }
+            } catch {
+                Write-Warning $_.Exception.Message
+            } finally {
+                $null = $attach.Reset()
+                $null = $detach.Reset()
+                $null = $active.Reset()
+            }
+        }
+        if ($watcher.HasExited -and $watcher.ExitCode -ne 0) {
+            throw "The WLAN watcher exited. Check the diagnostic log in $folder."
+        }
+    } finally {
+        foreach ($event in $active,$detach,$attach) { if ($event) { $event.Dispose() } }
+        if ($watcher) {
+            try {
+                Request-SessionStop $folder
+                if (!$watcher.WaitForExit(5000)) { throw 'The WLAN watcher did not confirm exit.' }
+            } finally { $watcher.Dispose() }
+        }
+        [IO.File]::Delete("$folder\winawdl_mt7925.exe")
+    }
+}
+
 if (![Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') { throw 'Use 64-bit PowerShell on Windows.' }
 if ($Action -ne 'Check') {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Start or Stop from an administrator console.' }
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use an administrator console for radio control.' }
 }
 if ($Action -eq 'Stop') {
     $last = Get-LastSession
@@ -363,4 +452,7 @@ if (!(Test-Path -LiteralPath $root)) { $null = New-Item -Path $root -ItemType Di
 $null = Get-LocalDirectory $root
 # Serialize device resets as well as startup. Windows releases this handle on process exit.
 $lock = [IO.File]::Open("$root\controller.lock", 'OpenOrCreate', 'Write', 'None')
-try { Start-TimedSession $source $card } finally { $lock.Dispose() }
+try {
+    if ($Action -eq 'Dock') { Start-DockSession $source $card }
+    else { Start-TimedSession $source $card }
+} finally { $lock.Dispose() }

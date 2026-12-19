@@ -65,6 +65,16 @@ Windows controls access to current connection details through its precise locati
 
 For a coexistence test, check the MT7925 with [the station probe](../tools/Test-MT7925Station.ps1) before starting AirDrop, during a transfer, and after stopping it. Use the interface-bound TCP option with a consenting endpoint to confirm that the traffic goes through this Wi-Fi card.
 
+### Open the dock controls
+
+On the RustyFiles replacement shell, enable **Show AirDrop in dock network controls (experimental)** and install the AirDrop add-on. With the signed managed lab package in place, use the verified bundle from the managed setup and start a dock session in an administrator console for the same Windows account.
+
+```powershell
+.\tools\Session.ps1 -Action Dock @session -ManagedStation -Channel 149
+```
+
+The Wi-Fi watcher starts first. The network panel offers **Start AirDrop link** when the controller is listening. **Stop AirDrop link** releases the monitor and the virtual adapter while the Wi-Fi watcher keeps running. The usual Wi-Fi controls continue to use Windows' saved profiles. This lab controller expires after the configured session length, at most 10 minutes. It uses local synchronization events for the two dock requests. The dock passes no paths, Wi-Fi credentials, or command lines to the elevated controller.
+
 ## Check one router
 
 The station experiment accepts one visible network name of 1 to 32 UTF-8 bytes. Enter the exact SSID including spaces. It never asks for a password. Use the same verified bundle and station-capable driver as above. Choose one of the following commands per session.

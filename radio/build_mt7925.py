@@ -76,7 +76,7 @@ def main():
             for flags in ([], ['--seconds','0'], ['--seconds','601'], ['--seconds','60','--run']):
                 trial = subprocess.run([str(out/'winawdl_mt7925.exe'), '--watch-windows-station', *flags],
                     cwd=temp, env=env, capture_output=True, text=True, timeout=5)
-                if trial.returncode != 1 or '--watch-windows-station requires only --seconds' not in trial.stderr:
+                if trial.returncode != 1 or '--watch-windows-station requires --seconds' not in trial.stderr:
                     raise RuntimeError('invalid WLAN watcher arguments accepted')
                 report['managed_station_argument_checks'] += 1
             if args.mutations:
