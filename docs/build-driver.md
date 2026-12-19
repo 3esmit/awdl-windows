@@ -1,0 +1,26 @@
+# Offline MT7925 driver build
+
+This builds the [MT7925 source](../driver/mt7925) for Windows x64. You can run it without administrator rights, a radio or a network connection. The script reads the source order from the upstream build script without executing its download step.
+
+## Prerequisites
+
+Use a Windows x64 development machine with Python 3.11, Visual Studio C++ tools for x64, the Windows SDK and the Windows Driver Kit (WDK) installed together. The tested versions were MSVC 14.44.35207, SDK and WDK 10.0.26100.0, and KMDF 1.33. The driver [INF](../driver/mt7925/mt7925_bringup.inf) targets Windows build 26100 and later on the exact PCI hardware ID `PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00`. A successful build says nothing about other revisions or subsystem IDs.
+
+## Build and inspect
+
+Open a Visual Studio Developer PowerShell at the checkout root. The build creates the output directory. Use the local wrapper below because the original upstream builder expects a separate diagnostic script and downloads development packages.
+
+```powershell
+py -3.11 .\tools\build_driver_local.py --out .\artifacts\kernel
+if ($LASTEXITCODE) { throw 'Driver build failed' }
+Get-FileHash -Algorithm SHA256 .\artifacts\kernel\mt7925_bringup.sys
+Get-Content -Raw .\artifacts\kernel\build-report.json
+```
+
+The script defaults to `VCToolsInstallDir`, `WindowsSdkDir` and SDK version `10.0.26100.0`. If your environment lacks those variables, pass `--vc-root` with the versioned MSVC directory containing `bin\Hostx64\x64\cl.exe` and `--sdk-root` with the Windows Kits directory containing `Include`, `Lib` and `Tools`. The optional `--sdk-version` selects matching headers, libraries and InfVerif from that installation. Use a different `--out` path for subsequent builds. An existing directory is never overwritten.
+
+The build checks the native AMD64 image and empty embedded certificate table, then runs InfVerif separately with `/w`, `/h` and `/u`. It writes the unsigned SYS, INF, driver license and a JSON report with source and output hashes. Build timestamps can change the SYS digest. Compare the report with the unsigned output of that same run.
+
+## Signing and installation
+
+**We have no production driver-signing keys.** This build creates no catalog and performs no signing, installation or hardware access. Passing INF validation does not certify the driver. Keep the unsigned build separate from any signed test package. A signed SYS has a different hash. See [driver installation and recovery](driver.md) for the requirements before testing on a dedicated adapter.

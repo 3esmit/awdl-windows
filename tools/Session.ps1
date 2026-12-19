@@ -1,0 +1,245 @@
+# Standalone, bounded AWDL session. See docs/session.md for the prerequisites.
+[CmdletBinding()]
+param(
+    [ValidateSet('Check','Start','Stop')][string] $Action = 'Check',
+    [string] $Bundle,
+    [string] $Country,
+    [string] $RadioHash,
+    [string] $DaemonHash,
+    [string] $DriverHash,
+    [ValidateRange(60,600)][int] $Seconds = 300,
+    [switch] $RestartAfterCleanStop
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'AWDL-Windows'
+$adapterGuid = [guid]'2be941ea-a750-450a-ba41-fdd8df0870b6'
+$digests = @{
+    'winawdl_mt7925.exe' = $RadioHash
+    'awdld.exe' = $DaemonHash
+    'wintun.dll' = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
+    'WIFI_MT7925_PATCH_MCU_1_1_hdr.bin' = '8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1'
+    'WIFI_RAM_CODE_MT7925_1_1.bin' = '23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120'
+}
+
+function Assert-SessionInputs {
+    if (!$Bundle -or $Country -cnotmatch '\A[A-Za-z]{2}\z') {
+        throw 'Supply -Bundle and the two-letter -Country code where the card is operating.'
+    }
+    $region = [Globalization.RegionInfo]::new($Country.ToUpperInvariant())
+    if ($region.TwoLetterISORegionName -ne $Country) { throw 'Invalid country code.' }
+    foreach ($hash in $DriverHash,$RadioHash,$DaemonHash) {
+        if ($hash -notmatch '\A[0-9a-f]{64}\z') { throw 'Supply SHA-256 values for the driver, radio and daemon.' }
+    }
+}
+
+function Get-LocalDirectory($Path) {
+    $folder = Get-Item -LiteralPath $Path -Force
+    if (!$folder.PSIsContainer -or $folder.FullName -notmatch '^[a-z]:\\' -or
+        $folder.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+        [IO.DriveInfo]::new($folder.FullName.Substring(0,3)).DriveType -ne 'Fixed') {
+        throw "Expected a local directory on a fixed drive: $Path"
+    }
+    return $folder.FullName
+}
+
+function Assert-BundleFiles($Folder) {
+    foreach ($file in $digests.Keys) {
+        $item = Get-Item -LiteralPath (Join-Path $Folder $file) -Force
+        if ($item.PSIsContainer -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $digests[$file]) {
+            throw "Unexpected runtime file: $file"
+        }
+    }
+    if ((Get-AuthenticodeSignature -LiteralPath "$Folder\wintun.dll").Status -ne 'Valid') {
+        throw 'Windows could not verify the Wintun signature.'
+    }
+}
+
+function Get-DedicatedCard {
+    $devices = @(Get-PnpDevice -PresentOnly | Where-Object {
+        $_.InstanceId -like 'PCI\VEN_14C3&DEV_7925&SUBSYS_60001A3B&REV_00\*'
+    })
+    if ($devices.Count -ne 1 -or $devices[0].Class -ne 'System' -or $devices[0].Status -ne 'OK') {
+        throw 'Expected one dedicated, healthy MT7925 with the supported subsystem and revision.'
+    }
+    $id = $devices[0].InstanceId
+    $binding = Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Service
+    $driver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='mt7925_bringup'"
+    if ($binding.Data -ne 'mt7925_bringup' -or !$driver.Started -or
+        (Get-FileHash -LiteralPath $driver.PathName -Algorithm SHA256).Hash -ne $DriverHash) {
+        throw 'The installed driver must be running and match the trusted driver digest.'
+    }
+    return $id
+}
+
+function Get-SessionAdapters {
+    # Enumerate with errors enabled so a failed query cannot look like a clean shutdown.
+    Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
+        $_.Name -eq 'awdl0' -or
+        ([string]$_.InterfaceGuid).Trim('{}') -eq $adapterGuid.ToString()
+    }
+}
+
+function Assert-RadioAvailable {
+    if ((Get-Process | Where-Object ProcessName -in 'awdld','winawdl_mt7925') -or (Get-SessionAdapters)) {
+        throw 'An AWDL helper or virtual adapter already exists. Stop its owner first.'
+    }
+}
+
+function Get-ReadyInterface {
+    $links = @(Get-SessionAdapters)
+    if ($links.Count -ne 1 -or $links[0].Status -ne 'Up' -or $links[0].Name -ne 'awdl0' -or
+        [guid]$links[0].InterfaceGuid -ne $adapterGuid) { return }
+    $addresses = @(Get-NetIPAddress -InterfaceIndex $links[0].ifIndex -AddressFamily IPv6 -AddressState Preferred -ErrorAction SilentlyContinue |
+        Where-Object { !$_.SkipAsSource -and $_.PrefixLength -eq 64 })
+    if ($addresses.Count -ne 1) { return }
+    $ip = [ipaddress]$addresses[0].IPAddress
+    $bytes = $ip.GetAddressBytes()
+    if ($ip.IsIPv6LinkLocal -and $bytes[11] -eq 255 -and $bytes[12] -eq 254) {
+        return $links[0].ifIndex
+    }
+}
+
+function Get-LastSession {
+    $null = Get-LocalDirectory $root
+    $entry = [IO.File]::ReadAllText("$root\current")
+    if ($entry -notmatch '\A[0-9a-f]{32}\z') { throw 'Invalid session identifier.' }
+    return Get-LocalDirectory (Join-Path $root $entry)
+}
+
+function Assert-ConfirmedStop($Folder) {
+    $response = 'Radio STOP reply: result=0 error=0 stop_error=0 stopped=1 quiescent=1 ready=0 stage=12 attempted=1 published=1 inflight=0'
+    if (!(Select-String -LiteralPath "$Folder\radio.log" -Pattern '^Radio STOP confirmed: stopped=1 quiescent=1 ready=0\.$' -Quiet) -or
+        !(Select-String -LiteralPath "$Folder\radio.err" -Pattern $response -SimpleMatch -Quiet)) {
+        throw 'The radio did not confirm a complete STOP. Do not restart automatically.'
+    }
+}
+
+function Assert-RestartAllowed($Folder, $Device) {
+    $proof = [IO.File]::ReadAllLines("$Folder\stopped.ok")
+    if ($proof.Length -ne 2 -or $proof[0] -ne $Device -or $proof[1] -ne $DriverHash) {
+        throw 'The clean stop must belong to the same device and driver.'
+    }
+    Assert-ConfirmedStop $Folder
+}
+
+function Request-SessionStop($Folder) {
+    if (![IO.File]::Exists("$Folder\stop")) {
+        [IO.File]::Open("$Folder\stop", 'CreateNew', 'Write', 'Read').Dispose()
+    }
+}
+
+function Complete-Session($Folder, $Radio, $Daemon, $Device, $Finished) {
+    $errors = @()
+    if ($Radio) {
+        try { Request-SessionStop $Folder } catch { $errors += "Stop signal failed: $_" }
+    }
+    foreach ($child in $Radio,$Daemon) {
+        if (!$child) { continue }
+        try {
+            if (!$child.WaitForExit(25000) -or $child.ExitCode -ne 0) { $errors += "Process $($child.Id) failed to exit cleanly." }
+        } catch { $errors += "Process status unavailable: $_" }
+    }
+    if ($Radio) {
+        try { Assert-ConfirmedStop $Folder } catch { $errors += $_.Exception.Message }
+    }
+    if ($Daemon) {
+        try {
+            $limit = [Diagnostics.Stopwatch]::StartNew()
+            while (Get-SessionAdapters) {
+                if ($limit.Elapsed.TotalSeconds -ge 5) { throw 'AWDL adapter still present.' }
+                Start-Sleep -Milliseconds 250
+            }
+        } catch { $errors += "Adapter cleanup failed: $_" }
+    }
+    foreach ($file in $digests.Keys) {
+        try { [IO.File]::Delete((Join-Path $Folder $file)) } catch { $errors += "Cannot remove staged $file. $_" }
+    }
+    if ($errors.Count) { throw ($errors -join ' ') }
+    if ($Finished -and $Daemon -and $Radio) {
+        [IO.File]::WriteAllLines("$Folder\stopped.tmp", [string[]]@($Device,$DriverHash))
+        [IO.File]::Move("$Folder\stopped.tmp", "$Folder\stopped.ok")
+        Write-Output "Shutdown confirmed. Logs in $Folder"
+    }
+}
+
+function Start-TimedSession($Source, $Device) {
+    # Invalidate the previous clean stop before issuing any command to the card.
+    $token = [guid]::NewGuid().ToString('N')
+    $folder = (New-Item -Path "$root\$token" -ItemType Directory).FullName
+    $radio = $daemon = $null
+    $readyIndex = $null
+    $finished = $false
+    try {
+        foreach ($file in $digests.Keys) { [IO.File]::Copy("$Source\$file", "$folder\$file") }
+        Assert-BundleFiles $folder
+        Assert-RadioAvailable
+        if ((Get-DedicatedCard) -ne $Device) { throw 'The dedicated device changed.' }
+        if ($RestartAfterCleanStop) { Assert-RestartAllowed (Get-LastSession) $Device }
+        [IO.File]::WriteAllText("$root\current", $token)
+        if ($RestartAfterCleanStop) {
+            & "$env:SystemRoot\System32\pnputil.exe" /restart-device $Device
+            if ($LASTEXITCODE -ne 0) { throw "Device restart returned $LASTEXITCODE." }
+            Start-Sleep -Seconds 2
+            Assert-RadioAvailable
+            if ((Get-DedicatedCard) -ne $Device) { throw 'The device changed after restart.' }
+        }
+        $process = @{ WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true }
+        $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
+            '--channel','6','--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $radio = Start-Process @process -FilePath "$folder\winawdl_mt7925.exe" -ArgumentList $argsRadio -RedirectStandardOutput "$folder\radio.log" -RedirectStandardError "$folder\radio.err"
+        # PowerShell 5.1 needs a retained handle to report a redirected process's exit code.
+        $null = $radio.Handle
+        while ($timer.Elapsed.TotalSeconds -lt $Seconds -and ![IO.File]::Exists("$folder\stop")) {
+            if ($radio.HasExited -or ($daemon -and $daemon.HasExited)) { throw 'AWDL helper exited unexpectedly.' }
+            if (!$daemon) {
+                if ($timer.Elapsed.TotalSeconds -gt 65) { throw 'Radio startup timed out.' }
+                if (Select-String -LiteralPath "$folder\radio.log" -SimpleMatch 'Local radio initialized' -Quiet) {
+                    $daemon = Start-Process @process -FilePath "$folder\awdld.exe" -ArgumentList '-c 6 -r -t 54' -RedirectStandardOutput "$folder\daemon.log" -RedirectStandardError "$folder\daemon.err"
+                    $null = $daemon.Handle
+                    $linkDeadline = $timer.Elapsed.TotalSeconds + 35
+                }
+            } elseif (!$readyIndex) {
+                if ($timer.Elapsed.TotalSeconds -gt $linkDeadline) { throw 'AWDL adapter startup timed out.' }
+                $readyIndex = Get-ReadyInterface
+                if ($readyIndex) { Write-Output "Ready on awdl0, index $readyIndex. Keep this console open through shutdown." }
+            }
+            Start-Sleep -Milliseconds 350
+        }
+        if (!$readyIndex) { throw 'Session ended before awdl0 was ready.' }
+        $finished = $true
+    } finally {
+        Complete-Session $folder $radio $daemon $Device $finished
+    }
+}
+
+if (![Environment]::Is64BitProcess -or $env:OS -ne 'Windows_NT') { throw 'Use 64-bit PowerShell on Windows.' }
+if ($Action -ne 'Check') {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Start or Stop from an administrator console.' }
+}
+if ($Action -eq 'Stop') {
+    $last = Get-LastSession
+    if ([IO.File]::Exists("$last\stopped.ok")) { Write-Output 'Session already stopped.'; return }
+    Request-SessionStop $last
+    Write-Output 'Stop requested. Wait for shutdown confirmation in the original console.'
+    return
+}
+
+Assert-SessionInputs
+$source = Get-LocalDirectory $Bundle
+Assert-BundleFiles $source
+$card = Get-DedicatedCard
+Assert-RadioAvailable
+if ($Action -eq 'Check') {
+    if ($RestartAfterCleanStop) { Assert-RestartAllowed (Get-LastSession) $card }
+    Write-Output 'Preflight passed. No radio commands sent.'
+    return
+}
+if (!(Test-Path -LiteralPath $root)) { $null = New-Item -Path $root -ItemType Directory }
+$null = Get-LocalDirectory $root
+# Serialize device resets as well as startup. Windows releases this handle on process exit.
+$lock = [IO.File]::Open("$root\controller.lock", 'OpenOrCreate', 'Write', 'None')
+try { Start-TimedSession $source $card } finally { $lock.Dispose() }
