@@ -21,6 +21,19 @@ The script defaults to `VCToolsInstallDir`, `WindowsSdkDir` and SDK version `10.
 
 The build checks the native AMD64 image and empty embedded certificate table, then runs InfVerif separately with `/w`, `/h` and `/u`. It writes the unsigned SYS, INF, driver license and a JSON report with source and output hashes. Build timestamps can change the SYS digest. Compare the report with the unsigned output of that same run.
 
+## Experimental WiFiCx image
+
+The managed-station target adds WiFiCx and NetAdapterCx to the existing MT7925 KMDF driver. It starts the station from the Windows Plug and Play device and uses its firmware-reported MAC address. The adapter reports a disconnected link. Router scanning, association, keys, packet I/O and the AWDL client binding still need implementation for this target. A power cycle also needs support for allocating a new DMA generation. The build produces a link-test image without an INF or catalog.
+
+Use the verified firmware images and license from a [local bundle](bundle.md) and choose a 5 GHz channel allowed in the machine's actual region. The build checks both firmware hashes and the license, embeds the unchanged firmware bytes, and verifies the bundle is present in the image.
+
+```powershell
+py -3.11 .\tools\build_driver_local.py --out .\artifacts\wificx `
+    --station-firmware $bundle --station-country BR --station-channel 149
+```
+
+This uses the [Microsoft WiFiCx initialization sequence](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/writing-a-wificx-client-driver). The dedicated driver build above remains the hardware test path for the AirDrop preview.
+
 ## Signing and installation
 
 **We have no production driver-signing keys.** This build creates no catalog and performs no signing, installation or hardware access. Passing INF validation does not certify the driver. Keep the unsigned build separate from any signed test package. A signed SYS has a different hash. See [driver installation and recovery](driver.md) for the requirements before testing on a dedicated adapter.

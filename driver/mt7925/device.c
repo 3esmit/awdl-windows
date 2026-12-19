@@ -8,6 +8,9 @@
 #include <wdmsec.h>
 #include <acpiioct.h>
 #include <ntiologc.h>
+#ifdef MT7925_WIFICX
+#include "managed/managed_station.h"
+#endif
 
 DEFINE_GUID(GUID_DEVINTERFACE_MT7925_BRINGUP,
     0x3c9e8b97, 0x7d9b, 0x4db2, 0x91, 0x3d, 0xda, 0x42, 0x79, 0x25, 0x00, 0x01);
@@ -112,10 +115,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
 NTSTATUS MtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
     WDF_OBJECT_ATTRIBUTES attributes;
-    WDF_IO_QUEUE_CONFIG queue;
-    WDF_FILEOBJECT_CONFIG files;
     WDFDEVICE device;
     NTSTATUS status;
+#ifdef MT7925_WIFICX
+    status = MtCxConfigureDeviceInit(init);
+    if (!NT_SUCCESS(status)) return status;
+#else
+    WDF_IO_QUEUE_CONFIG queue;
+    WDF_FILEOBJECT_CONFIG files;
     UNICODE_STRING sddl;
     RtlInitUnicodeString(&sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
     WdfDeviceInitSetDeviceType(init, FILE_DEVICE_UNKNOWN);
@@ -130,6 +137,7 @@ NTSTATUS MtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
     attributes.SynchronizationScope = WdfSynchronizationScopeNone;
     WdfDeviceInitSetFileObjectConfig(init, &files, &attributes);
+#endif
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&callbacks);
     callbacks.EvtDevicePrepareHardware = MtPrepare;
     callbacks.EvtDeviceReleaseHardware = MtRelease;
@@ -138,14 +146,19 @@ NTSTATUS MtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     callbacks.EvtDeviceSurpriseRemoval = MtSurpriseRemoval;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &callbacks);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, MT_DEVICE);
+#ifndef MT7925_WIFICX
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
     attributes.SynchronizationScope = WdfSynchronizationScopeDevice;
+#endif
     status = WdfDeviceCreate(&init, &attributes, &device);
     if (!NT_SUCCESS(status)) return MtLogFailure(WdfDriverWdmGetDriverObject(driver), MtFailureDeviceCreate, 0, status);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     status = WdfWaitLockCreate(&attributes, &MtGetDevice(device)->lifecycle_lock);
     if (!NT_SUCCESS(status)) return MtLogFailure(WdfDeviceWdmGetDeviceObject(device), MtFailureWaitLock, 0, status);
+#ifdef MT7925_WIFICX
+    return MtCxInitializeDevice(device);
+#else
     status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_MT7925_BRINGUP, NULL);
     if (!NT_SUCCESS(status)) return MtLogFailure(WdfDeviceWdmGetDeviceObject(device), MtFailureDeviceInterface, 0, status);
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
@@ -154,6 +167,7 @@ NTSTATUS MtDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init) {
     status = WdfIoQueueCreate(device, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) return MtLogFailure(WdfDeviceWdmGetDeviceObject(device), MtFailureQueue, 0, status);
     return status;
+#endif
 }
 
 static NTSTATUS MtReadPci(WDFDEVICE device, PCI_COMMON_CONFIG *pci) {
@@ -311,9 +325,38 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     WdfWaitLockAcquire(ctx->lifecycle_lock, NULL);
     if (!ctx->prepared || ctx->removed || ctx->failed) status = STATUS_INVALID_DEVICE_STATE;
     else ctx->powered = TRUE;
+#ifdef MT7925_WIFICX
+    if (NT_SUCCESS(status)) {
+        /* Let the class extension consume a station owned by the PnP
+         * device. An AWDL client's file handle cannot stop this generation. */
+        int error = MT_INVALID;
+        if (!ctx->chip.attempted) {
+            ctx->writes_enabled = TRUE;
+            error = MtReadPlatform(device, &ctx->radio.platform);
+            if (!error) error = MtPrepareData(device);
+            if (!error) error = mt_radio_start_station(&ctx->radio.session, &ctx->chip, &ctx->runtime,
+                MtCxFirmware, MtCxFirmwareBytes, &MtCxRadioConfig, &ctx->radio.platform,
+                ctx->radio_scratch, sizeof(ctx->radio_scratch));
+            ctx->writes_enabled = FALSE;
+        }
+        if (error) {
+            ctx->failed = TRUE;
+            ctx->powered = FALSE;
+            status = STATUS_DEVICE_HARDWARE_ERROR;
+        }
+    }
+#endif
     WdfWaitLockRelease(ctx->lifecycle_lock);
+#ifdef MT7925_WIFICX
+    if (NT_SUCCESS(status)) {
+        status = MtCxPublishCapabilities(device, MtCxRadioConfig.primary, ctx->radio.session.nic.nss);
+        /* D0Exit may be skipped when D0Entry fails. Fence the active DMA
+         * here before returning an error from the class extension. */
+        if (!NT_SUCCESS(status)) (void)MtD0Exit(device, previous);
+    }
+#endif
     if (!NT_SUCCESS(status)) return MtLogFailure(WdfDeviceWdmGetDeviceObject(device), MtFailureD0Entry, 0, status);
-    return status; /* Never auto-start firmware or reuse an old DMA generation. */
+    return status;
 }
 NTSTATUS MtD0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target) {
     MT_DEVICE *ctx = MtGetDevice(device);

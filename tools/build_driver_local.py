@@ -12,10 +12,14 @@ import struct
 import subprocess
 import tempfile
 
+from prepare_bundle import DEPENDENCIES, check
 
 SOURCE = Path(__file__).resolve().parents[1] / "driver" / "mt7925"
 DRIVER = "mt7925_bringup"
+STATION_DRIVER = "mt7925_wificx"
 KMDF = "1.33"
+WIFICX = "1.0"
+NETADAPTER = "2.2"
 
 
 def sources():
@@ -47,7 +51,24 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def build(vc, sdk, version, out):
+def station_firmware(work, folder, country, channel):
+    names = ("LICENCE.mediatek", "WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", "WIFI_RAM_CODE_MT7925_1_1.bin")
+    license_bytes, patch, ram = (check(name, (folder / name).read_bytes(), DEPENDENCIES[name])
+                                 for name in names)
+    bundle = struct.pack("<IIII", 0x3546574D, 1, len(patch), len(ram)) + patch + ram
+    generated = work / "station_firmware.c"
+    with generated.open("w", encoding="ascii") as handle:
+        handle.write('#include "device.h"\n#include "managed/managed_station.h"\n')
+        handle.write("const uint8_t MtCxFirmware[] = {\n")
+        for i in range(0, len(bundle), 16):
+            handle.write("    " + ",".join(f"0x{byte:02x}" for byte in bundle[i:i + 16]) + ",\n")
+        handle.write("};\nconst uint32_t MtCxFirmwareBytes = sizeof(MtCxFirmware);\n")
+        handle.write(f"const mt_radio_config MtCxRadioConfig = "
+                     f"{{{{'{country[0]}','{country[1]}'}},{{0,0}},0,{channel},{channel},20,0,18}};\n")
+    return generated, license_bytes, bundle
+
+
+def build(vc, sdk, version, out, station=None):
     tools = vc / "bin/Hostx64/x64"
     compiler = tools / "cl.exe"
     linker = tools / "link.exe"
@@ -55,10 +76,25 @@ def build(vc, sdk, version, out):
     includes = [vc / "include", *(sdk / "Include" / version / d for d in ("km", "shared", "ucrt")),
                 sdk / "Include/wdf/kmdf" / KMDF]
     libs = [sdk / "Lib" / version / "km/x64", sdk / "Lib/wdf/kmdf/x64" / KMDF]
-    for path in (compiler, linker, infverif, *includes, *libs):
+    driver = DRIVER
+    defines = []
+    extension_libs = []
+    if station:
+        driver = STATION_DRIVER
+        includes.extend([sdk / "Include" / version / "km/wificx" / WIFICX,
+                         sdk / "Include" / version / "km/netcx/kmdf/adapter" / NETADAPTER,
+                         sdk / "Include" / version / "shared/netcx/shared/1.0"])
+        libs.extend([sdk / "Lib" / version / "km/x64/wificx" / WIFICX,
+                     sdk / "Lib" / version / "km/x64/netcx/kmdf/adapter" / NETADAPTER])
+        defines = ["/DMT7925_WIFICX"]
+        extension_libs = ["wificxstub.lib", "netadaptercxstub.lib"]
+    required = [compiler, linker, *includes, *libs]
+    if not station:
+        required.append(infverif)
+    for path in required:
         if not path.exists():
             raise FileNotFoundError(f"Missing MSVC, SDK or WDK component: {path}")
-    names = sources()
+    inputs = [SOURCE / name for name in sources()]
     out.parent.mkdir(parents=True, exist_ok=True)
     # Keep partial results private until the compiler, linker and INF checks pass.
     with tempfile.TemporaryDirectory(prefix="mt7925-", dir=out.parent) as tmp:
@@ -72,27 +108,36 @@ def build(vc, sdk, version, out):
         def run(*args):
             subprocess.run(args, cwd=work, env=env, check=True)
 
+        if station:
+            firmware, license_bytes, firmware_bundle = station_firmware(work, *station)
+            inputs.extend([SOURCE / "managed/wificx_station.c", firmware])
+            (result / "LICENCE.mediatek").write_bytes(license_bytes)
         objects = []
-        for name in names:
-            obj = name + ".obj"
+        for source in inputs:
+            obj = source.name + ".obj"
             run(compiler, "/nologo", "/c", "/W4", "/WX", "/kernel", "/Zl", "/GS", "/guard:cf",
                 "/D_AMD64_", "/D_WIN64", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A00000C",
                 "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33", "/external:W0",
-                *("/external:I" + str(p) for p in includes), "/Fo" + obj, SOURCE / name)
+                *defines, "/I" + str(SOURCE),
+                *("/external:I" + str(p) for p in includes), "/Fo" + obj, source)
             objects.append(obj)
-        binary = result / (DRIVER + ".sys")
+        binary = result / (driver + ".sys")
         run(linker, "/nologo", "/driver:wdm", "/release", "/subsystem:native",
             "/entry:FxDriverEntry", "/nodefaultlib", "/machine:x64", "/integritycheck",
             "/guard:cf", "/dynamicbase", "/nxcompat", "/out:" + str(binary),
             *("/libpath:" + str(p) for p in libs), *objects, "ntoskrnl.lib", "hal.lib",
-            "wmilib.lib", "WdfDriverEntry.lib", "WdfLdr.lib", "BufferOverflowFastFailK.lib")
+            "wmilib.lib", "WdfDriverEntry.lib", "WdfLdr.lib", "BufferOverflowFastFailK.lib", *extension_libs)
         verify_unsigned(binary)
-        inf = result / (DRIVER + ".inf")
-        shutil.copyfile(SOURCE / inf.name, inf)
+        if station and firmware_bundle not in binary.read_bytes():
+            raise ValueError("The linked driver does not contain the complete pinned firmware bundle")
         shutil.copyfile(SOURCE / "LICENSE", result / "LICENSE")
-        modes = ["/w", "/h", "/u"]
-        for mode in modes:
-            run(infverif, mode, "/v", inf)
+        modes = []
+        if not station:
+            inf = result / (driver + ".inf")
+            shutil.copyfile(SOURCE / inf.name, inf)
+            modes = ["/w", "/h", "/u"]
+            for mode in modes:
+                run(infverif, mode, "/v", inf)
         report = {
             "stage": "linked_unsigned_not_installed", "architecture": "AMD64",
             "sdk": version, "kmdf": KMDF, "msvc": vc.name, "infverif": modes,
@@ -100,6 +145,16 @@ def build(vc, sdk, version, out):
                               if p.suffix in (".c", ".h", ".inf") or p.name == "build_driver.py"},
             "sha256": digest(binary), "bytes": binary.stat().st_size,
         }
+        if station:
+            report["station"] = {
+                "country": station[1], "channel": station[2],
+                "firmware_sha256": hashlib.sha256(firmware_bundle).hexdigest(),
+                "wificx": WIFICX, "netadaptercx": NETADAPTER,
+            }
+            report["source_sha256"].update({
+                p.relative_to(SOURCE).as_posix(): digest(p) for p in sorted((SOURCE / "managed").iterdir())
+                if p.suffix in (".c", ".h")
+            })
         (result / "build-report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         result.rename(out)
         print(f"Unsigned driver in {out}, SHA-256 {report['sha256']}")
@@ -113,6 +168,9 @@ def main():
                         help="Windows Kits/10 directory (defaults to WindowsSdkDir)")
     parser.add_argument("--sdk-version", default="10.0.26100.0")
     parser.add_argument("--out", type=Path, default=Path("artifacts/kernel"))
+    parser.add_argument("--station-firmware", type=Path, help="Build the experimental WiFiCx image with pinned firmware")
+    parser.add_argument("--station-country", help="Two-letter country code for the experimental image")
+    parser.add_argument("--station-channel", type=int, choices=(36, 40, 44, 48, 149, 153, 157, 161, 165))
     args = parser.parse_args()
     if not args.vc_root or not args.sdk_root:
         parser.error("Set --vc-root and --sdk-root or run in a Visual Studio developer shell")
@@ -120,8 +178,13 @@ def main():
         parser.error("Expected a four-part SDK version")
     if args.out.exists():
         parser.error("Choose a fresh output directory")
+    station = None
+    if any((args.station_firmware, args.station_country, args.station_channel)):
+        if not args.station_firmware or not args.station_channel or not re.fullmatch("[A-Z]{2}", args.station_country or ""):
+            parser.error("Station build needs --station-firmware, --station-country and --station-channel")
+        station = (args.station_firmware.resolve(), args.station_country, args.station_channel)
     try:
-        build(args.vc_root.resolve(), args.sdk_root.resolve(), args.sdk_version, args.out.resolve())
+        build(args.vc_root.resolve(), args.sdk_root.resolve(), args.sdk_version, args.out.resolve(), station)
     except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Driver build failed: {exc}\n")
 
