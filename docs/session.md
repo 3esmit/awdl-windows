@@ -7,7 +7,7 @@ Use this controller when an application needs an AWDL link. It does not start ap
 - Use Windows x64 with 64-bit Windows PowerShell 5.1 and the [dedicated driver](driver.md) already installed on the one supported MT7925 subsystem. The card cannot provide ordinary Wi-Fi while that driver is installed. Keep a separate network connection available.
 - Use a reviewed copy of the script and native binaries. Record the SHA-256 hashes of the two helpers at build time and of the **signed** driver before installation. The driver hash must match the installed `mt7925_bringup.sys`. Only use a driver package you trust. There is no production-signed driver release here.
 - Prepare a local bundle on a fixed disk containing `winawdl_mt7925.exe`, `awdld.exe`, `wintun.dll`, `WIFI_MT7925_PATCH_MCU_1_1_hdr.bin` and `WIFI_RAM_CODE_MT7925_1_1.bin`. Keep the matching licenses. The script checks all five hashes and the Wintun signature, then stages and verifies the files again in a fresh folder under Program Files.
-- Confirm that channel 6, 20 MHz and the requested power of 10 dBm are permitted at the test location. Use the actual two-letter country code for the device. The native radio has a 600-second maximum runtime.
+- Confirm that the selected channel, 20 MHz bandwidth and the requested power of 10 dBm are permitted at the test location. Use the actual two-letter country code for the device. The controller limits each session to 600 seconds.
 
 ## Start
 
@@ -27,6 +27,18 @@ $session = @{
 ```
 
 Wait for **Ready on awdl0**. The interface index shown is the IPv6 scope for link-local addresses. Read it again after each session. For example, inspect the interface from another console with `Get-NetIPAddress -InterfaceAlias awdl0 -AddressFamily IPv6`. The link appearing does not guarantee a peer is present or that a particular application protocol is supported.
+
+## Choose one channel
+
+The default is channel 6 on 2.4 GHz, the configuration used for the iPhone tests. The standalone controller can also select channel 44 or 149 on 5 GHz. Both helpers must come from this branch. They use the same fixed channel for the whole session. The driver can reject a channel under the device's local regulatory rules.
+
+For example, to test the [unassociated station](hardware.md#station-context-experiment) on a permitted channel 44, replace the Start command above with the following command.
+
+```powershell
+.\tools\Session.ps1 -Action Start @session -Channel 44 -StationContext
+```
+
+The daemon advertises the selected channel in every availability slot. Discovery still requires overlap with the peer's schedule. This setup cannot join the router even if it uses the same channel. Channel 44 and 149 have only been tested offline.
 
 ## Stop and repeat
 
@@ -49,4 +61,4 @@ If another controller used the card since the last standalone run, or shutdown f
 
 ## Offline checks
 
-`powershell.exe -NoProfile -File .\tests\Session.Tests.ps1` exercises mocked device selection, digest checks, interface identity, shutdown and restart conditions. It never opens a device or starts a helper. The standalone controller was tested with mocks. The physical phone tests used the same radio protocol and daemon options through a separate application-specific controller.
+`powershell.exe -NoProfile -File .\tests\Session.Tests.ps1` exercises mocked device selection, digest checks, channel selection, interface identity, shutdown and restart conditions. It never opens a device or starts a helper. The [standalone hardware test](hardware.md#channel-6-hardware-test) used channel 6. The physical phone transfers used a separate application-specific controller.

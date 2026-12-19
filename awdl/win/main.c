@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Modified 2026-12-19 for awdl-windows: allow fixed-channel trials without a target peer. */
 /* AWDL daemon for Windows: OWL's protocol core, driven by the radio daemon.
- * Usage: awdld [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] [-v].
+ * Usage: awdld [-c 6|44|149] [-F] [-P peer] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] [-v].
+ * -F: use fixed-channel slot policy. -P: also observe the specified peer.
  * -n: no host adapter. -r: no device identities in the log. -s: spatial
  * streams to announce, 2 unless told. -l: announce the long guard interval
  * only. -j: microseconds to wait for the next TCP segment of a burst before
@@ -114,9 +116,11 @@ int main(int argc, char *argv[]) {
 	int short_guard_interval = 1;
 	int option;
 	winawdl_join_segments(DEFAULT_JOIN_WAIT_US);
-	while ((option = getopt(argc, argv, "c:nrs:lj:t:vP:")) != -1) {
+	while ((option = getopt(argc, argv, "c:Fnrs:lj:t:vP:")) != -1) {
 		if (option == 'c') {
 			channel = atoi(optarg);
+		} else if (option == 'F') {
+			winawdl_trial_fixed_channel(1);
 		} else if (option == 'P') {
 			struct ether_addr *addr = ether_aton(optarg);
 			if (!addr || (addr->ether_addr_octet[0] & 1)) return EXIT_FAILURE;
@@ -143,7 +147,7 @@ int main(int argc, char *argv[]) {
 				log_level++;
 		} else {
 			fprintf(stderr,
-				"usage: %s [-c 6|44|149] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] "
+				"usage: %s [-c 6|44|149] [-F] [-P peer] [-n] [-r] [-s 1|2] [-l] [-j us] [-t Mbps] [-v] "
 				"[-v]\n",
 				argv[0]);
 			return EXIT_FAILURE;

@@ -59,7 +59,8 @@ def main():
                     ('reply-ready','mt7925_codec.h','if(r.ready && (!r.attempted','if(!r.ready && (!r.attempted'),
                     ('firmware-hash','mt7925_device.h','if(actual!=expected)','if(actual!=expected && false)'),
                     ('link-reserved','mt7925_bridge.h','if(h.reserved || h.length>RADIO_LINK_MAX_PAYLOAD ||','if(h.length>RADIO_LINK_MAX_PAYLOAD ||'),
-                    ('firmware-address','mt7925_bridge.h','retry(Address,address_request(p,station_context_),-3);',';'),
+                    ('firmware-address','mt7925_bridge.h','retry(Address,address_request(p,station_context_),-3);','retry(Status,{},-3);'),
+                    ('station-channel','mt7925_bridge.h','if(reply.primary!=primary_ || reply.center!=primary_ || reply.width!=20)','if(reply.width!=20)'),
                     ('fixed-trial-channel','mt7925_bridge.h','if(fixed_channel_ && ch!=primary_)','if(fixed_channel_ && false)'),
                 ]
                 outcomes=[]

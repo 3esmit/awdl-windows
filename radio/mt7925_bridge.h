@@ -96,8 +96,12 @@ public:
   void command(const radio_link_header& h,std::span<const uint8_t> p) {
     if(length(h)!=p.size())throw std::runtime_error("short radio-link command");
     if(h.type==RADIO_LINK_SET_ADDRESS) {
-      retry(Address,address_request(p,station_context_),-3);
-      if(station_context_)events_<<"MT7925 station context ready (unassociated)"<<std::endl;
+      const auto reply=retry(Address,address_request(p,station_context_),-3);
+      if(station_context_) {
+        if(reply.primary!=primary_ || reply.center!=primary_ || reply.width!=20)
+          throw std::runtime_error("station channel differs from the fixed AWDL channel");
+        events_<<"MT7925 station context ready (unassociated)"<<std::endl;
+      }
       std::lock_guard lock(policy_);std::copy(p.begin(),p.end(),source_.begin());identity_=true;
       // Publish local identity only after the firmware command is acknowledged.
       // This does not prove that a peer observed an automatic receiver ACK.

@@ -19,7 +19,7 @@ py -3.11 .\radio\build_mt7925.py --out .\artifacts\radio --vc-root $vc --sdk-roo
 if ($LASTEXITCODE) { throw 'Radio build or tests failed' }
 ```
 
-Use a fresh output directory for each invocation. The build scripts compile the helpers and run 10 AWDL and 5 radio test programs. The AWDL build probes the compiler's support for the upstream bitfield layout flag, including code generation. The frame serialization tests run with either layout.
+Use a fresh output directory for each invocation. The build scripts compile the helpers and run 11 AWDL and 5 radio test programs. The AWDL build probes the compiler's support for the upstream bitfield layout flag, including code generation. The frame serialization tests run with either layout.
 
 Read `verification.json` in each output directory. Expect `success` to be true and `hardware_access` to be false. Each report includes the source and executable digests, the commands and their exit codes. Keep reports local because compiler arguments can contain user paths.
 
@@ -30,6 +30,8 @@ powershell.exe -NoProfile -File .\tests\Driver.Tests.ps1
 if ($LASTEXITCODE) { throw 'Driver lifecycle tests failed' }
 powershell.exe -NoProfile -File .\tests\Session.Tests.ps1
 if ($LASTEXITCODE) { throw 'Session tests failed' }
+py -3.11 -m unittest discover -s tests -p test_mt7925_station.py
+if ($LASTEXITCODE) { throw 'Station tests failed' }
 py -3.11 -m unittest discover -s tests -p test_prepare_bundle.py
 if ($LASTEXITCODE) { throw 'Bundle tests failed' }
 ```

@@ -1,5 +1,6 @@
 """Build pinned OWL with installed Clang and Windows SDK; no driver/runtime activation."""
 # Modified 2026-12-19 for awdl-windows: probe the target's bitfield option.
+# Modified 2026-12-19 for awdl-windows: test fixed channels with a simulated daemon startup.
 import argparse
 import hashlib
 import json
@@ -70,6 +71,9 @@ def main():
                 return target
             exe=link('awdld',[objects[p] for p in upstream+windows+host])
             run([exe,'-c','0'],temp,1) # Reject invalid channel before pipe/adapter access.
+            obj=compile(source/'tests/fixed_channel_test.c',True,True)
+            exe=link('fixed_channel_test',[obj]+[objects[p] for p in upstream+windows+host if p!=source/'win/main.c'])
+            run([exe],temp)
             tests={'host_frame':['host_frame'],'tcp_merge':['tcp_merge'],'frame_fixup':['frame_fixup'],'service_bridge':['service_bridge','frame_fixup'],'redact':['redact'],'posix_win':['posix_win']}
             for name,parts in tests.items():
                 test=source/'tests'/(name+'_test.c');obj=compile(test,False,True)

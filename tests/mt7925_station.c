@@ -20,6 +20,14 @@ static mt_chip chip;
 static uint8_t reply[MT_RADIO_REPLY_BYTES];
 static unsigned calls, fail_at;
 static int failure;
+enum { MISSING_STATUS = 1 };
+
+/* mt7925_mcu_set_chctx sends BSS 1 and a separate 16-byte RLM TLV.
+ * The default fixture is channel 6, 20 MHz, two streams, 2.4 GHz. */
+static const uint8_t channel6[] = {
+    1,0,0,0, 2,0,16,0, 6,6,0,0, 2,2,0,0, 1,0,0,0
+};
+static uint8_t expected_rlm[sizeof channel6];
 
 /* Golden command bytes from the pinned mt76_connac_mcu_uni_add_dev layout.
  * The monitor keeps index 0. The unassociated STA uses index 1, WMM 1,
@@ -35,11 +43,17 @@ static int send_command(void *ctx, uint32_t cmd, const uint8_t *p, uint32_t len,
     };
     CHECK(ctx == &radio && wait == 1 && status);
     ++calls;
-    CHECK(calls <= 4);
-    CHECK(cmd == (MT_MCU_UNI | (calls == 3 ? 2u : 1u)));
-    CHECK(len == (calls == 3 ? sizeof bss : sizeof monitor));
-    CHECK(memcmp(p, calls == 3 ? bss : calls == 2 ? station : monitor, len) == 0);
+    CHECK(calls <= 5);
+    CHECK(cmd == (MT_MCU_UNI | (calls == 3 || calls == 4 ? 2u : 1u)));
+    if (calls == 4) {
+        CHECK(!radio.session.station_context);
+        CHECK(len == sizeof expected_rlm && !memcmp(p, expected_rlm, len));
+    } else {
+        CHECK(len == (calls == 3 ? sizeof bss : sizeof monitor));
+        CHECK(memcmp(p, calls == 3 ? bss : calls == 2 ? station : monitor, len) == 0);
+    }
     if (calls == fail_at && failure == MT_FW_TIMEOUT) return MT_FW_TIMEOUT;
+    if (calls == fail_at && failure == MISSING_STATUS) return MT_OK;
     *status = calls == fail_at ? 1 : 0;
     return MT_OK;
 }
@@ -52,6 +66,7 @@ static void reset(void) {
     memset(&chip, 0, sizeof chip);
     memset(&tx, 0, sizeof tx);
     calls = fail_at = 0;
+    memcpy(expected_rlm, channel6, sizeof channel6);
     radio.start_attempted = s->attempted = s->ready = 1;
     s->stage = 12;
     radio.chip = s->chip = &chip;
@@ -63,10 +78,13 @@ static void reset(void) {
     runtime.firmware.send = send_command;
     runtime.firmware.context = &radio;
     memcpy(s->nic.mac, nic, sizeof nic);
-    s->nic.bands = 1;
-    s->domain.count = 1;
+    s->nic.nss = 2;
+    s->nic.bands = 3;
+    s->domain.count = 3;
     s->domain.rules[0] = (mt_reg_rule){2402, 2482, 40, 0, 0};
-    CHECK(mt_channel_prepare(&s->channel, &runtime, &s->domain, 1, 0, country, 0) == MT_OK);
+    s->domain.rules[1] = (mt_reg_rule){5170, 5250, 40, 0, 0};
+    s->domain.rules[2] = (mt_reg_rule){5735, 5815, 40, 0, 0};
+    CHECK(mt_channel_prepare(&s->channel, &runtime, &s->domain, s->nic.bands, 0, country, 0) == MT_OK);
     s->channel.configured = s->channel.monitor = 1;
     s->channel.primary = s->channel.center = 6;
     s->channel.width = 20;
@@ -99,25 +117,38 @@ static void protocol(void) {
     tx.inflight = 0;
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
     CHECK(radio.session.station_context == 1);
-    CHECK(calls == 3 && word(20) == 1 && !memcmp(reply+68, nic, sizeof nic));
+    CHECK(calls == 4 && word(20) == 1 && !memcmp(reply+68, nic, sizeof nic));
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
-    CHECK(calls == 4);
+    CHECK(calls == 5);
     request(MT_RADIO_ADDRESS, v1, sizeof v1, MT_INVALID);
     request(MT_RADIO_CHANNEL, channel, sizeof channel, MT_OK);
     channel[4] = channel[8] = 11;
     request(MT_RADIO_CHANNEL, channel, sizeof channel, MT_INVALID);
-    CHECK(calls == 4 && word(44) == 6 && word(20) == 1);
+    CHECK(calls == 5 && word(44) == 6 && word(20) == 1);
     request(MT_RADIO_STOP, NULL, 0, MT_OK);
     CHECK(!radio.session.station_context);
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
-    CHECK(calls == 4 && word(20) == 0 && word(28) == 1);
+    CHECK(calls == 5 && word(20) == 0 && word(28) == 1);
 
     reset();
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
     CHECK(mt_radio_device_close(&radio, 0) == MT_OK); /* Surprise removal */
     CHECK(!radio.session.station_context && !radio.session.ready && !runtime.active);
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
-    CHECK(calls == 3);
+    CHECK(calls == 4);
+}
+
+static void channel_context(uint8_t channel, uint8_t band, uint8_t streams) {
+    reset();
+    radio.session.nic.nss = streams;
+    radio.session.channel.primary = radio.session.channel.center = channel;
+    CHECK(mt_channel_permits_tx(&radio.session.channel));
+    expected_rlm[8] = expected_rlm[9] = channel;
+    expected_rlm[12] = expected_rlm[13] = streams;
+    expected_rlm[16] = band;
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
+    CHECK(calls == 4 && radio.session.station_context && word(20) == 1);
+    CHECK(word(44) == channel && word(48) == channel && word(52) == 20);
 }
 
 static void rejected(void) {
@@ -151,6 +182,12 @@ static void rejected(void) {
     request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
     CHECK(!calls && radio.session.ready);
     reset();
+    radio.session.nic.nss = 0;
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
+    radio.session.nic.nss = 3;
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
+    CHECK(!calls && radio.session.ready);
+    reset();
     radio.session.channel.center = 8;
     radio.session.channel.width = 40;
     CHECK(mt_channel_permits_tx(&radio.session.channel));
@@ -167,11 +204,12 @@ static void rejected(void) {
     CHECK(!calls);
 }
 
-static void failed_command(unsigned index, int error) {
+static void failed_command(unsigned index, int response) {
+    int error = response == MISSING_STATUS ? MT_FW_PROTOCOL : response;
     reset();
     fail_at = index;
-    failure = error;
-    if (index == 4) request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
+    failure = response;
+    if (index == 5) request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
     request(MT_RADIO_ADDRESS, v2, sizeof v2, error);
     CHECK(calls == index && word(12) == (uint32_t)error);
     CHECK(!radio.session.station_context);
@@ -184,10 +222,17 @@ static void failed_command(unsigned index, int error) {
 
 int main(void) {
     protocol();
+    for (uint8_t nss = 1; nss <= 2; ++nss) {
+        channel_context(6, 1, nss);
+        channel_context(36, 2, nss);
+        channel_context(44, 2, nss);
+        channel_context(149, 2, nss);
+    }
     rejected();
-    for (unsigned i = 1; i <= 4; ++i) {
+    for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);
+        failed_command(i, MISSING_STATUS);
     }
     return 0;
 }

@@ -140,14 +140,18 @@ int mt_radio_channel(mt_radio_session *s,uint32_t primary,uint32_t center,uint32
     error=mt_channel_monitor(&s->channel,primary,center,width);
     return s->channel.fault ? fail(s,error) : error;
 }
+static int interface_command(mt_mcu_runtime *r,uint32_t id,const uint8_t *request,uint32_t size) {
+    /* The BASIC and RLM commands have the same ID. Each needs its own successful reply. */
+    uint32_t status=0xffffffffu;
+    int error=r->firmware.send(r->firmware.context,MT_MCU_UNI|id,request,size,1,&status);
+    return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
+}
 static int update_device(mt_mcu_runtime *r,uint8_t index,const uint8_t mac[6]) {
     uint8_t request[16]={0,255,0,0,0,0,12,0,1,0,0,0,0,0,0,0};
-    uint32_t i,status=0xffffffffu;
-    int error;
+    uint32_t i;
     request[0]=index;
     for (i=0;i<6;++i) request[10+i]=mac[i];
-    error=r->firmware.send(r->firmware.context,MT_MCU_UNI|1u,request,16,1,&status);
-    return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
+    return interface_command(r,1,request,sizeof(request));
 }
 static int create_station(mt_radio_session *s) {
     /* Pinned mt7925_mac_link_bss_add and mt76_connac_mcu_uni_add_dev:
@@ -155,7 +159,7 @@ static int create_station(mt_radio_session *s) {
      * next reserved WCID. MAC initialization already cleared all 20 slots. */
     mt_mcu_runtime *r=s->runtime;
     uint8_t bss[36]={0};
-    uint32_t status=0xffffffffu;
+    uint8_t rlm[20]={1,0,0,0,2,0,16,0};
     int error=update_device(r,1,s->nic.mac);
     if (error) return error;
     bss[0]=1;bss[6]=32; /* BSS 1, BASIC TLV */
@@ -163,8 +167,15 @@ static int create_station(mt_radio_session *s) {
     bss[12]=1;bss[14]=1; /* CONNECTION_INFRA_STA = 0x00010001 */
     bss[16]=1;bss[17]=1; /* initial BSS state, WMM 1 */
     bss[24]=MT_MONITOR_WCID-1;bss[30]=MT_MONITOR_WCID-1;
-    error=r->firmware.send(r->firmware.context,MT_MCU_UNI|2u,bss,36,1,&status);
-    return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
+    error=interface_command(r,2,bss,sizeof(bss));
+    if (error) return error;
+    /* mt7925_mcu_set_chctx sends UNI_BSS_INFO_RLM to the station. Use the
+     * approved 20 MHz geometry of the live monitor without retuning it. */
+    rlm[8]=(uint8_t)s->channel.primary;
+    rlm[9]=(uint8_t)s->channel.center;
+    rlm[12]=rlm[13]=(uint8_t)s->nic.nss;
+    rlm[16]=s->channel.primary<=14 ? 1 : 2;
+    return interface_command(r,2,rlm,sizeof(rlm));
 }
 static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     uint32_t i,any=0,different=0,permanent=0;
@@ -176,7 +187,8 @@ static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     if (!any || (shared && (!different || !permanent || (s->nic.mac[0]&1u)))) return MT_INVALID;
     error=live(s);
     if (error) return error;
-    if (shared && (s->channel.width!=20 || !mt_channel_permits_tx(&s->channel))) return MT_INVALID;
+    if (shared && (s->channel.width!=20 || !s->nic.nss || s->nic.nss>2 ||
+        !mt_channel_permits_tx(&s->channel))) return MT_INVALID;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
     /* Free the permanent address on OMAC0 before reserving it for OMAC1.
      * No partially acknowledged setup may remain usable. */

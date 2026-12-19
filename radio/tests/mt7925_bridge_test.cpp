@@ -20,11 +20,13 @@ struct Fake {
   std::deque<Bytes> receive;
   Bytes own;int address_pending=0,address_calls=0;bool reject_address=false;
   bool station_context=false;Bytes last_address;
+  uint32_t address_width=20;
   std::vector<uint32_t> tx_channels;
   Reply call(uint32_t op,std::span<const uint8_t> input={}) {
     auto p=wire_reply();
     if(op==Address) {
       ++address_calls;
+      put32(p,52,address_width);
       last_address.assign(input.begin(),input.end());
       if(input.size()!=12 || le32(input,0)!=(station_context?2u:1u) || input[10]!=uint8_t(station_context) || input[11])
         throw std::runtime_error("bad ADDRESS request");
@@ -115,6 +117,21 @@ void station_tests(){
   command(bridge,RADIO_LINK_TX,packet());
   check(station.tx_count==1,"acknowledged station leaves monitor TX usable");
   rejects([&]{command(bridge,RADIO_LINK_SET_CHANNEL,{44});},"station refuses to change channel");
+  for(uint32_t channel:{44u,149u}) {
+    Fake band;band.station_context=true;
+    std::ostringstream log;
+    Bridge shared(band,channel,running,budget,true,nullptr,true,log);
+    rejects([&]{command(shared,RADIO_LINK_SET_ADDRESS,mac);},"station rejects a reply for another channel");
+    band.channel=channel;band.address_width=40;
+    rejects([&]{command(shared,RADIO_LINK_SET_ADDRESS,mac);},"station rejects a reply for another width");
+    check(log.str().empty(),"mismatched station has no readiness marker");
+    rejects([&]{command(shared,RADIO_LINK_TX,packet());},"channel mismatch cannot authorize traffic");
+    band.address_width=20;
+    command(shared,RADIO_LINK_SET_ADDRESS,mac);
+    check(log.str()=="MT7925 station context ready (unassociated)\n","matching 5 GHz station reports ready");
+    command(shared,RADIO_LINK_TX,packet());
+    check(band.tx_channels==std::vector<uint32_t>({channel}),"AWDL remains on the same 5 GHz channel");
+  }
 }
 void bridge_tests(){
   Fake fixed_device;Bridge fixed(fixed_device,6,[]{return false;},std::chrono::milliseconds(200),true);

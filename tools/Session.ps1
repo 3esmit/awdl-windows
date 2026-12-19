@@ -9,7 +9,8 @@ param(
     [string] $DriverHash,
     [ValidateRange(60,600)][int] $Seconds = 300,
     [switch] $RestartAfterCleanStop,
-    [switch] $StationContext
+    [switch] $StationContext,
+    [ValidateSet('6','44','149')][string] $Channel = '6'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -188,8 +189,11 @@ function Start-TimedSession($Source, $Device) {
         }
         $process = @{ WorkingDirectory=$folder; WindowStyle='Hidden'; PassThru=$true }
         $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
-            '--channel','6','--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
+            '--channel',$Channel,'--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
         if ($StationContext) { $argsRadio += '--station-context' }
+        $argsDaemon = "-c $Channel -r -t 54"
+        # The daemon already advertises a fixed schedule on channel 6.
+        if ($Channel -ne '6') { $argsDaemon += ' -F' }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $radio = Start-Process @process -FilePath "$folder\winawdl_mt7925.exe" -ArgumentList $argsRadio -RedirectStandardOutput "$folder\radio.log" -RedirectStandardError "$folder\radio.err"
         # PowerShell 5.1 needs a retained handle to report a redirected process's exit code.
@@ -199,7 +203,7 @@ function Start-TimedSession($Source, $Device) {
             if (!$daemon) {
                 if ($timer.Elapsed.TotalSeconds -gt 65) { throw 'Radio startup timed out.' }
                 if (Select-String -LiteralPath "$folder\radio.log" -SimpleMatch 'Local radio initialized' -Quiet) {
-                    $daemon = Start-Process @process -FilePath "$folder\awdld.exe" -ArgumentList '-c 6 -r -t 54' -RedirectStandardOutput "$folder\daemon.log" -RedirectStandardError "$folder\daemon.err"
+                    $daemon = Start-Process @process -FilePath "$folder\awdld.exe" -ArgumentList $argsDaemon -RedirectStandardOutput "$folder\daemon.log" -RedirectStandardError "$folder\daemon.err"
                     $null = $daemon.Handle
                     $linkDeadline = $timer.Elapsed.TotalSeconds + 35
                 }

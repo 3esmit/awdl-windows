@@ -7,7 +7,7 @@ The tested setup is an x64 PC with a MediaTek MT7925, hardware ID `PCI\VEN_14C3&
 | Stock Windows MediaTek driver, as tested | Available | No AWDL interface |
 | This dedicated driver, idle | Unavailable | Ready for an explicit session |
 | This driver with the radio helper and OWL running | Unavailable | IPv6 link through Wintun |
-| Experimental station context | Unassociated, no IP traffic | Untested on hardware |
+| Experimental station context | Unassociated, no router traffic | Two peers observed on channel 6 |
 
 ## Why the Wi-Fi tile can disappear
 
@@ -21,7 +21,7 @@ The default session uses one interface. With the optional `-StationContext` swit
 
 The [driver](../driver/mt7925/radio_session.c) first assigns the random AWDL address to interface 0. It then uses the permanent address reported by the card for station 1. It waits for firmware acknowledgement at each step. The two interfaces use separate hardware table entries, 19 and 18. The layout follows the pinned mt76 [interface allocation](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt7925/main.c#L377-L443) and [firmware commands](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt76_connac_mcu.c#L1194-L1303).
 
-The driver rejects address collisions and channel changes. Firmware errors stop the session. The helper requires a successful version 2 address request and never retries with version 1. The old driver rejects that request. The normal version 1 transaction is unchanged.
+After allocating the second interface, the driver sends a separate [radio link management command](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt7925/mcu.c#L2639-L2654) with the monitor's approved 20 MHz channel, band and the card's stream count. Sending this before router association is experimental. A missing, late or negative firmware reply stops setup. The driver rejects address collisions and channel changes. The helper requires a successful version 2 address request and never retries with version 1. The original dedicated driver rejects that request. The normal version 1 transaction is unchanged.
 
 ### Offline verification
 
@@ -34,9 +34,15 @@ powershell.exe -NoProfile -File .\tests\Session.Tests.ps1
 if ($LASTEXITCODE) { throw 'Session tests failed' }
 ```
 
-The C harness runs the driver request handler and channel policy against simulated firmware. It checks command bytes, duplicate setup, conflicting addresses, invalid requests, outstanding traffic, stop, removal, timeouts and rejected commands. The [helper build](build.md) also tests the radio side. No hardware is accessed by these checks.
+The C harness runs the driver request handler and channel policy against simulated firmware. It checks the channel command with one and two streams on channels 6, 36, 44 and 149. Channel 36 is a driver fixture only. The harness also checks duplicate setup, conflicting addresses, invalid requests, outstanding traffic, stop, removal, timeouts and rejected commands. The [helper build](build.md) also tests the radio side. No hardware is accessed by these checks.
 
-### Hardware verification still needed
+### Channel 6 hardware test
+
+On December 19, 2026, a one-minute Windows 11 session ran on the MT7925 listed above. A local test package used a distinct INF name and version 0.0.3.1 for rollback. The firmware acknowledged the two device addresses, station BSS and channel configuration. Windows brought up the IPv6 link on `awdl0`. The final daemon report showed two peers, 953 received AWDL action frames and zero received data frames. These counts do not identify either peer or establish file transfer.
+
+The radio reported a clean STOP, the virtual adapter disappeared and the original dedicated driver was restored. The signed SYS digest matched the original package. Ethernet remained the internet connection. We did not associate with an access point, test a file transfer in this configuration or operate on 5 GHz. The next hardware milestones are an AirDrop transfer with the second interface present and a verified router connection over that same physical card.
+
+### Repeating the experiment
 
 Use a lab device with a recovery path and matching driver and helper built from this branch. The INF is unchanged, so identify the installed driver by its signed SYS digest. The [installation tool](driver.md) requires a stock adapter. It cannot upgrade the dedicated driver in place. Use the original installation's recovery procedure first if needed.
 
@@ -44,6 +50,6 @@ For the [standalone session](session.md#start) only, the opt-in start command is
 
 ## What simultaneous operation would require
 
-After validating the second context, the driver still needs router association, authentication, a network data path and scheduling that keeps the router connection alive during AWDL traffic. The fixed 2.4 GHz channel 6 session cannot serve a 5 GHz router on a different channel. To use Windows' existing network chooser, a driver would also have to expose a managed interface to Windows. See Microsoft's [WiFiCx overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wifi-wdf-class-extension-wificx).
+The driver still needs router association, authentication and a network data path. Selecting the same channel as the router only removes the need to retune. A router on a different channel requires scheduling to keep its connection alive during AWDL traffic. To use Windows' existing network chooser, a driver would also have to expose a managed interface to Windows. See Microsoft's [WiFiCx overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wifi-wdf-class-extension-wificx).
 
 A valid test would keep an active router connection on this same physical card while sending and receiving files over AWDL. It would verify the route, sustained connectivity, both transfers and recovery after the session ends. An Ethernet connection or a second radio cannot establish that result. We have not achieved it with this driver.

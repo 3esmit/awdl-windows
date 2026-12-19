@@ -6,6 +6,16 @@ $tree = [Management.Automation.Language.Parser]::ParseFile(
 if ($errorsFound) { throw ($errorsFound -join ' ') }
 $stationSwitch = $tree.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'StationContext' }
 if ($stationSwitch.StaticType -ne [switch] -or $stationSwitch.DefaultValue) { throw 'Expected an opt-in -StationContext switch' }
+$parseChannel = [scriptblock]::Create($tree.ParamBlock.Extent.Text + "`n" + 'return $Channel')
+if ((& $parseChannel) -ne '6') { throw 'Expected default channel 6' }
+foreach ($number in 6,44,149) {
+    if ((& $parseChannel -Channel $number) -ne $number) { throw "Channel $number was not passed through" }
+}
+foreach ($invalid in '36','0','149 -v','-1') {
+    try { $null = & $parseChannel -Channel $invalid }
+    catch [System.Management.Automation.ParameterBindingException] { continue }
+    throw "Unexpected AWDL channel accepted: $invalid"
+}
 foreach ($name in 'Assert-SessionInputs','Get-DedicatedCard','Get-ReadyInterface',
         'Assert-ConfirmedStop','Assert-RestartAllowed','Request-SessionStop','Complete-Session','Start-TimedSession') {
     $node = $tree.Find({param($part)
@@ -133,9 +143,12 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
         return $run.Radio
     }
     if ($FilePath -ne "$WorkingDirectory\awdld.exe") { throw 'Unexpected executable' }
+    $run.DaemonArgs = $ArgumentList -join ' '
     $run.Daemon = New-FakeProcess 'daemon'
     $line = switch ($case) {
         'station' { $marker }
+        'station44' { $marker }
+        'station149' { $marker }
         'no-interface' { $marker }
         'prefix' { "error: $marker" }
         'suffix' { "$marker failed" }
@@ -154,9 +167,10 @@ function Start-Sleep {
 $marker = 'MT7925 station context ready (unassociated)'
 $RestartAfterCleanStop = $false
 $Seconds = 60
-foreach ($case in 'default','station','delayed','missing','prefix','suffix','case','stdout','no-interface') {
-    $StationContext = $case -ne 'default'
-    $expected = $case -in 'default','station','delayed'
+foreach ($case in 'default','station','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface') {
+    $Channel = switch ($case) { 'station149' { '149' } 'station44' { '44' } 'monitor44' { '44' } default { '6' } }
+    $StationContext = $case -notin 'default','monitor44'
+    $expected = $case -in 'default','station','station44','station149','monitor44','delayed'
     $run = @{ Polls=0; Ready=$null; Station=$false }
     $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
     try {
@@ -172,6 +186,12 @@ foreach ($case in 'default','station','delayed','missing','prefix','suffix','cas
         }
         if ($run.Args -cnotcontains '--fixed-channel' -or ($run.Args -ccontains '--station-context') -ne $StationContext) {
             throw "Wrong radio arguments in $case"
+        }
+        $i = [array]::IndexOf($run.Args, '--channel')
+        $expectedDaemon = "-c $Channel -r -t 54"
+        if ($Channel -ne '6') { $expectedDaemon += ' -F' }
+        if ($i -lt 0 -or $run.Args[$i + 1] -ne $Channel -or $run.DaemonArgs -cne $expectedDaemon) {
+            throw "Radio and daemon must both use channel $Channel in $case"
         }
         if (($null -ne $run.Ready) -ne $expected -or ($case -eq 'delayed' -and $run.Ready -lt 2)) {
             throw "Incorrect link readiness in $case"
