@@ -119,11 +119,12 @@ MT_API int mt_radio_station_cancel(mt_radio_session *);
 /* A validated, whole Windows request for the associated BSS. Firmware
  * acknowledgement installs the keys but leaves the data port closed. */
 MT_API int mt_radio_station_change_keys(mt_radio_session *,const mt_station_key_change *,uint32_t count,int install);
+enum mt_eapol_protection { MT_EAPOL_REQUIRE_CCMP, MT_EAPOL_CLEAR, MT_EAPOL_CLEAR_WHEN_UNKEYED };
 /* Driver-internal controlled-port traffic only. Outgoing bytes are accepted
  * only for the current bound peer. The receiver gets an ephemeral Ethernet
  * frame for the OS supplicant, under the existing radio serialization. */
 void mt_radio_station_set_eapol_receiver(mt_radio_session *,mt_radio_eapol_receiver,void *);
-MT_API int mt_radio_station_send_eapol(mt_radio_session *,const uint8_t *,uint32_t);
+MT_API int mt_radio_station_send_eapol(mt_radio_session *,const uint8_t *,uint32_t,enum mt_eapol_protection);
 /* WCID fixed to initialized monitor BSS WCID19. Policy checked on every submit;
  * token acceptance is not an over-air ACK or peer receipt. */
 MT_API int mt_radio_transmit(mt_radio_session *,const uint8_t *,uint32_t,

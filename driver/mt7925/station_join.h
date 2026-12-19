@@ -40,4 +40,7 @@ MT_API uint32_t mt_station_eapol_encode(const mt_station_join *,uint16_t sequenc
     const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity);
 MT_API uint32_t mt_station_eapol_decode(const mt_station_join *,const uint8_t *record,uint32_t bytes,
     uint8_t *ethernet,uint32_t capacity);
+/* The radio has checked CCMP integrity and stripped the IV and MIC. */
+uint32_t mt_station_eapol_decode_protected(const mt_station_join *,const uint8_t *mpdu,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,uint32_t *tid);
 #endif

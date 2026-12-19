@@ -540,7 +540,7 @@ static void station_association(void) {
     mt_radio_station_set_eapol_receiver(s,observe_station_eapol,&received);
     memcpy(ethernet,ap,6);memcpy(ethernet+6,nic,6);ethernet[12]=0x88;ethernet[13]=0x8e;
     memcpy(ethernet+14,test_eapol,sizeof test_eapol);
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_INVALID);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_INVALID);
     CHECK(mt_radio_station_begin(s,ap,ap_ssid,sizeof ap_ssid,ap_beacon,sizeof ap_beacon)==MT_OK);
     CHECK(calls==2 && s->join.phase==MT_STATION_AUTH_READY && !s->station_bound);
     join_rx_reply(0xb0,0,0,0);
@@ -592,23 +592,24 @@ static void station_association(void) {
     s->fcs=0;
     s->channel.monitor=1;
     ethernet[12]=0x08;ethernet[13]=0; /* Ordinary IPv4 remains blocked. */
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_INVALID && join_sent==2);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_INVALID && join_sent==2);
     ethernet[12]=0x88;ethernet[13]=0x8e;
     ethernet[5]^=1;
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_INVALID && join_sent==2);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_INVALID && join_sent==2);
     ethernet[5]^=1;
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_OK && join_sent==3);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_REQUIRE_CCMP)==MT_INVALID && join_sent==2);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_OK && join_sent==3);
     sent=join_tx_pool+2*MT_TX_SLOT_BYTES+MT_TXWI_BYTES;
     CHECK(sent[0]==8 && sent[1]==1 && sent[22]==32 && sent[30]==0x88 && sent[31]==0x8e);
     CHECK(!memcmp(sent+4,ap,6) && !memcmp(sent+10,nic,6) && !memcmp(sent+16,ap,6));
     CHECK(!memcmp(sent+32,test_eapol,sizeof test_eapol));
     CHECK((sent[-61]&0x3f)==0x20 && sent[-60]==MT_STATION_PEER_WCID);
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_PENDING && join_sent==3);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_PENDING && join_sent==3);
     CHECK(mt_radio_station_cancel(s)==MT_PENDING);
     (void)mt_radio_service(s,16,&size);
     join_tx_release(s->station_token);
     CHECK(mt_radio_station_cancel(s)==MT_OK && calls==6 && !s->station_bound && s->join.phase==MT_STATION_IDLE);
-    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet)==MT_INVALID && join_sent==3);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof ethernet,MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_INVALID && join_sent==3);
     CHECK(s->channel.monitor && s->channel.primary==149 && runtime.active && tx.active);
 }
 
@@ -676,8 +677,10 @@ static void key_associated_fixture(void) {
     join_reset();
     key_commands=security_commands=leave_commands=0;
     radio.session.join.phase=MT_STATION_ASSOCIATED;
+    radio.session.join.rate_table=18;
     radio.session.station_bound=1;
     memcpy(radio.session.join.bssid,ap,sizeof(ap));
+    memcpy(radio.session.join.local,nic,sizeof(nic));
     runtime.firmware.send=station_key_mcu;
 }
 
@@ -750,6 +753,84 @@ static void key_dma_reclaim(void) {
     consumed=2;
     CHECK(mt_pcie_reclaim_keys(&transport)==MT_OK && transport.key_slot_count==0);
     CHECK(storage[0][40]==0x5b && !memcmp(storage[1],empty,sizeof(empty)) && storage[1][124]==0x5b);
+}
+
+static uint8_t *protected_frame(uint64_t pn,uint32_t qos,uint8_t key_id,uint32_t group4) {
+    static const uint8_t llc[]={0xaa,0xaa,3,0,0,0,0x88,0x8e};
+    const uint32_t index=runtime.data_rx.tail;
+    uint8_t *p=join_rx_pool+128u*index,*group1=p+32+16*group4,*frame=group1+16;
+    const uint32_t header=24+2*qos,bytes=(uint32_t)(frame-p)+header+sizeof llc+sizeof test_eapol;
+    memset(p,0,bytes);
+    p[0]=(uint8_t)bytes;p[3]=2u<<3;
+    p[4]=MT_STATION_PEER_WCID;p[6]=(uint8_t)(1|group4*8u|key_id<<5);p[7]=0x80;
+    p[8]=MT_STATION_OMAC;p[10]=4;p[13]=149;p[14]=1;
+    for (uint32_t i=0;i<6;++i) group1[i]=(uint8_t)(pn>>(8*i));
+    frame[0]=qos ? 0x88 : 8;frame[1]=0x42;
+    if (qos) frame[24]=3;
+    memcpy(frame+4,nic,6);memcpy(frame+10,ap,6);memcpy(frame+16,ap,6);
+    memcpy(frame+header,llc,sizeof(llc));
+    memcpy(frame+header+sizeof(llc),test_eapol,sizeof(test_eapol));
+    join_rx_desc[index].ctrl=MT_DMA_DONE|MT_DMA_LAST0|(bytes<<16);
+    return p;
+}
+
+static void consume_protected(mt_radio_session *s) {
+    uint32_t length;
+    CHECK(mt_radio_receive_record(s,join_scratch,sizeof(join_scratch),join_rx,sizeof(join_rx),&length)==MT_PENDING);
+    CHECK(length==0);
+}
+
+static void protected_eapol(void) {
+    mt_radio_session *s=&radio.session;
+    const mt_station_key_change pair={0x010203040506ULL,{1},MT_STATION_PAIRWISE,0};
+    uint8_t ethernet[14+sizeof(test_eapol)]={0};
+    uint32_t seen=0,consumed,token;
+    uint8_t *dma;
+    key_associated_fixture();
+    mt_radio_station_set_eapol_receiver(s,observe_station_eapol,&seen);
+    protected_frame(pair.receive_pn+1,0,0,0);
+    consume_protected(s);
+    CHECK(seen==0);
+    CHECK(mt_radio_station_change_keys(s,&pair,1,1)==MT_OK);
+    protected_frame(pair.receive_pn,0,0,0);
+    consume_protected(s);
+    dma=protected_frame(pair.receive_pn+1,0,0,0);
+    dma[7]|=2; /* Hardware integrity error. */
+    consume_protected(s);
+    dma=protected_frame(pair.receive_pn+1,0,0,0);
+    dma[7]=0; /* No completed security check. */
+    consume_protected(s);
+    dma=protected_frame(pair.receive_pn+1,0,0,0);
+    dma[8]=0; /* Monitor BSS. */
+    consume_protected(s);
+    protected_frame(pair.receive_pn+1,0,1,0);
+    consume_protected(s);
+    dma=protected_frame(pair.receive_pn+1,0,0,0);
+    dma[48+24+6]=8;dma[48+24+7]=0; /* Ordinary IPv4 stays closed. */
+    consume_protected(s);
+    CHECK(seen==0);
+    protected_frame(pair.receive_pn+1,0,0,0);
+    consume_protected(s);
+    CHECK(seen==1);
+    protected_frame(pair.receive_pn+1,0,0,0);
+    consume_protected(s);
+    CHECK(seen==1);
+    protected_frame(pair.receive_pn+1,1,0,1);
+    consume_protected(s);
+    CHECK(seen==2 && s->station_keys[MT_STATION_PAIRWISE].receive_pn[3]==pair.receive_pn+1);
+    memcpy(ethernet,ap,6);memcpy(ethernet+6,nic,6);ethernet[12]=0x88;ethernet[13]=0x8e;
+    memcpy(ethernet+14,test_eapol,sizeof(test_eapol));
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof(ethernet),MT_EAPOL_REQUIRE_CCMP)==MT_OK);
+    CHECK(join_sent==1 && join_tx_pool[MT_TXWI_BYTES+1]==0x41 && (join_tx_pool[12]&2));
+    CHECK(mt_radio_transmit(s,join_tx_pool+MT_TXWI_BYTES,32+sizeof(test_eapol),18,0,&token)==MT_INVALID);
+    CHECK(mt_radio_service(s,16,&consumed)==MT_OK || !consumed);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof(ethernet),MT_EAPOL_CLEAR_WHEN_UNKEYED)==MT_OK);
+    CHECK(join_sent==2 && join_tx_pool[MT_TX_SLOT_BYTES+MT_TXWI_BYTES+1]==0x41 && (join_tx_pool[MT_TX_SLOT_BYTES+12]&2));
+    (void)mt_radio_service(s,16,&consumed);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof(ethernet),MT_EAPOL_CLEAR)==MT_OK);
+    CHECK(join_sent==3 && join_tx_pool[2*MT_TX_SLOT_BYTES+MT_TXWI_BYTES+1]==1 && !(join_tx_pool[2*MT_TX_SLOT_BYTES+12]&2));
 }
 
 static void beacon_signal(void) {
@@ -840,6 +921,7 @@ int main(void) {
     rejected_station_association();
     station_keys();
     key_dma_reclaim();
+    protected_eapol();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

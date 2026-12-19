@@ -18,6 +18,15 @@ typedef struct mt_rx_stats {
     uint32_t short_rxd[3], short_header_bytes; /* RXD1/2/3 belong to this sample. */
     uint8_t short_header[16];
 } mt_rx_stats;
+typedef struct mt_rx_ccmp_frame {
+    const uint8_t *mpdu;
+    uint64_t pn;
+    uint32_t bytes,wcid,bss,channel;
+    uint8_t key_id,to_local;
+} mt_rx_ccmp_frame;
+/* View of a hardware-decrypted MPDU with the IV and MIC stripped.
+ * The caller must still check its BSS, key identity and replay counter. */
+int mt_rx_ccmp_view(const uint8_t *,uint32_t,uint32_t fcs,mt_rx_ccmp_frame *);
 /* With 1 or 2 station chains, append measured signal to beacon radiotap
  * headers when available. Zero keeps the original 14-byte format. */
 int mt_rx_station_record(const uint8_t *,uint32_t,uint32_t,uint32_t,

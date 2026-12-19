@@ -215,15 +215,14 @@ uint32_t mt_station_eapol_encode(const mt_station_join *j,uint16_t sequence,
     return bytes+18;
 }
 
-uint32_t mt_station_eapol_decode(const mt_station_join *j,const uint8_t *record,uint32_t bytes,
-    uint8_t *ethernet,uint32_t capacity) {
-    const uint8_t *frame;
+static uint32_t station_decode_eapol(const mt_station_join *j,const uint8_t *frame,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,uint32_t protect,uint32_t *tid) {
     uint32_t fc,header,payload;
-    if (!j || j->phase!=MT_STATION_ASSOCIATED || !ethernet) return 0;
-    frame=station_frame(j,record,&bytes);
-    if (!frame || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
+    if (!frame || bytes<24 || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
         !equal(frame+10,j->bssid,6) || !equal(frame+16,j->bssid,6)) return 0;
     fc=le16(frame)&~(0x0800u|0x2000u); /* Retry and More Data do not change the payload. */
+    if ((fc&0x4000u)!=protect) return 0;
+    fc&=~0x4000u;
     if (fc!=0x0208 && fc!=0x0288) return 0;
     header=fc==0x0288 ? 26u : 24u;
     if (bytes<=header+sizeof(eapol_llc) || (header==26 && (frame[24]&0x80u)) ||
@@ -233,5 +232,20 @@ uint32_t mt_station_eapol_decode(const mt_station_join *j,const uint8_t *record,
     copy(ethernet,j->local,6);copy(ethernet+6,j->bssid,6);
     ethernet[12]=0x88;ethernet[13]=0x8e;
     copy(ethernet+14,frame+header+sizeof(eapol_llc),payload);
+    if (tid) *tid=header==26 ? frame[24]&15u : 0;
     return 14+payload;
+}
+
+uint32_t mt_station_eapol_decode(const mt_station_join *j,const uint8_t *record,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity) {
+    const uint8_t *frame;
+    if (!j || j->phase!=MT_STATION_ASSOCIATED || !ethernet) return 0;
+    frame=station_frame(j,record,&bytes);
+    return station_decode_eapol(j,frame,bytes,ethernet,capacity,0,0);
+}
+
+uint32_t mt_station_eapol_decode_protected(const mt_station_join *j,const uint8_t *frame,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,uint32_t *tid) {
+    if (!j || j->phase!=MT_STATION_ASSOCIATED || !ethernet || !tid) return 0;
+    return station_decode_eapol(j,frame,bytes,ethernet,capacity,0x4000u,tid);
 }

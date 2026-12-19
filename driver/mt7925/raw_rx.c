@@ -24,6 +24,30 @@ static int frame_offset(uint32_t d1,uint32_t d2,uint32_t total,uint32_t *result,
     if (n>total-offset) return MT_INVALID;
     *result=offset+n;return MT_OK;
 }
+int mt_rx_ccmp_view(const uint8_t *p,uint32_t size,uint32_t fcs,mt_rx_ccmp_frame *out) {
+    uint32_t d0,d1,d2,d3,total,offset,iv;
+    uint64_t pn=0;
+    if (!p || !out || size<32 || fcs>1) return MT_INVALID;
+    d0=le32(p);total=d0&0xffffu;
+    if (d0>>27!=2 || total<32 || total>size) return MT_INVALID;
+    d1=le32(p+4);d2=le32(p+8);d3=le32(p+12);
+    /* Require normal raw CCMP with a completed security check and Group 1
+     * metadata. Cipher errors and already-translated frames are excluded. */
+    if ((d1&0x80010000u)!=0x80010000u || (d1&0x07800000u) ||
+        ((d2>>16)&31u)!=4 || (d2&0x39800080u) || (d3&0x01000000u) || (p[16]&3u)) return MT_INVALID;
+    if (frame_offset(d1,d2,total,&offset,0) || total-offset<24u+4u*fcs) return MT_INVALID;
+    iv=(d1&(1u<<19)) ? 48u : 32u;
+    for (uint32_t i=0;i<6;++i) pn|=(uint64_t)p[iv+i]<<(8*i);
+    out->pn=pn;
+    out->mpdu=p+offset;
+    out->bytes=total-offset-4u*fcs;
+    out->wcid=d1&0xfffu;
+    out->bss=d2&63u;
+    out->channel=(d3>>8)&255u;
+    out->key_id=(uint8_t)((d1>>21)&3u);
+    out->to_local=((d3>>16)&3u)==1;
+    return MT_OK;
+}
 static int decode(const uint8_t *p, uint32_t size, uint32_t fcs, uint32_t chains,
     uint8_t *out, uint32_t capacity, uint32_t *length, uint32_t *reason, uint32_t *own) {
     uint32_t d0,d1,d2,d3,total,type,offset,i,frame,fc,hdr,amsdu;

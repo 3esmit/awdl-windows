@@ -106,7 +106,7 @@ MT_API int mt_runtime_service(mt_mcu_runtime *,uint32_t budget,uint32_t *consume
 MT_API int mt_runtime_radio_receive(mt_mcu_runtime *, uint8_t *, uint32_t,
     uint32_t, uint8_t *, uint32_t, uint32_t *);
 int mt_runtime_station_receive(mt_mcu_runtime *,uint8_t *,uint32_t,
-    uint32_t,uint32_t,uint8_t *,uint32_t,uint32_t *);
+    uint32_t,uint32_t,uint8_t *,uint32_t,uint32_t *,uint32_t *);
 /* Read-only verification after platform ownership/reset/ring setup/DMA enable.
  * Checks the exact allocations and reset indices before permitting doorbells.
  * One activation per preparation; timeout/stop requires hardware reset and a
