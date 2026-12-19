@@ -64,6 +64,11 @@ MT_API int mt_radio_service(mt_radio_session *,uint32_t budget,uint32_t *consume
  * leaves the previous session usable; partial command failure stops it.
  */
 MT_API int mt_radio_channel(mt_radio_session *,uint32_t,uint32_t,uint32_t);
+/* Pause or resume the AWDL monitor while keeping the station's firmware
+ * context and DMA generation alive. Resume uses the existing station
+ * channel. Caller drains transmit completions and retries on MT_PENDING.
+ * A failed firmware transition goes through the normal hard-stop path. */
+MT_API int mt_radio_set_awdl_enabled(mt_radio_session *,uint32_t enabled);
 /* Update OMAC0 through the fixed DEV_INFO_ACTIVE command. Wait for in-flight
  * TX to drain before changing source identity; no BSS/channel recreation.
  * Success is firmware command acknowledgement, not observed receiver ACK.

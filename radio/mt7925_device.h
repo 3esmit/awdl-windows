@@ -87,7 +87,8 @@ public:
   }
   Reply call(uint32_t operation,std::span<const uint8_t> input={}) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if(operation<Start || operation>Address || input.size()>56+2*8*1024*1024)throw std::runtime_error("invalid driver request");
+    if(((operation<Start || operation>Address) && operation!=AwdlMonitor) ||
+        input.size()>56+2*8*1024*1024)throw std::runtime_error("invalid driver request");
     Bytes out(operation==Poll?PollBytes:ReplyBytes);DWORD count=0;
     DWORD code=CTL_CODE(FILE_DEVICE_UNKNOWN,operation,METHOD_BUFFERED,operation==Status?FILE_READ_DATA:FILE_READ_DATA|FILE_WRITE_DATA);
     if(!DeviceIoControl(handle_,code,input.empty()?nullptr:const_cast<uint8_t*>(input.data()),static_cast<DWORD>(input.size()),

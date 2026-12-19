@@ -11,6 +11,7 @@
 #define MT_RADIO_STOP 0x80au
 #define MT_RADIO_ADDRESS 0x80bu
 #define MT_RADIO_DIAGNOSTICS 0x80cu
+#define MT_RADIO_AWDL 0x80du
 #define MT_RADIO_DIAGNOSTIC_BYTES 2436u
 /* Diagnostics v12 preserves prior field offsets (header size/version change).
  * At 724 and748, six LE32 words:
@@ -49,6 +50,9 @@ typedef struct mt_radio_device {
  * CHANNEL: version,primary,center,width. TX: version,rate,no_ack,size,MPDU.
  * ADDRESS: v1,MAC6,zero2 or v2,MAC6,1,0 to reserve a station alongside AWDL.
  * The v2 result covers both firmware contexts. STATUS/POLL/STOP: empty.
+ * AWDL: version 1, enabled (0 or 1). The reply's ready bit refers to the
+ * monitor. A pause keeps the station alive only while the owner holds the
+ * device open. STOP, close, and power removal remain device-wide.
  * POLL returns at most one full radio-link RX record.
  * Caller serializes requests, cleanup and PnP; STATUS requires no MMIO.
  */

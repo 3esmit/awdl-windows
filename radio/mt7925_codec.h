@@ -11,6 +11,7 @@
 namespace mt7925 {
 using Bytes=std::vector<uint8_t>;
 constexpr uint32_t Start=0x805,Status=0x806,Channel=0x807,Tx=0x808,Poll=0x809,Stop=0x80a,Address=0x80b;
+constexpr uint32_t AwdlMonitor=0x80d;
 constexpr size_t ReplyBytes=96,PollBytes=16501;
 inline uint32_t le16(std::span<const uint8_t> p,size_t n) {
   if(n>p.size() || p.size()-n<2) throw std::runtime_error("short u16");
@@ -69,6 +70,9 @@ inline Bytes start_request(std::span<const uint8_t> bundle,const Config& c) {
 }
 inline Bytes channel_request(uint32_t primary,uint32_t center,uint32_t width) {
   Bytes p(16);put32(p,0,1);put32(p,4,primary);put32(p,8,center);put32(p,12,width);return p;
+}
+inline Bytes awdl_monitor_request(bool enabled) {
+  Bytes p(8);put32(p,0,1);put32(p,4,enabled?1u:0u);return p;
 }
 inline Bytes address_request(std::span<const uint8_t> mac,bool station_context=false) {
   if(mac.size()!=6 || (mac[0]&1) || std::all_of(mac.begin(),mac.end(),[](auto b){return b==0;}))

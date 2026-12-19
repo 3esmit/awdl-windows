@@ -61,7 +61,7 @@ static int live(mt_radio_session *s) {
     error=r->mcu.fault ? r->mcu.fault : r->rx.fault ? r->rx.fault :
         r->data_rx.fault ? r->data_rx.fault : r->data_tx ? r->data_tx->fault : MT_INVALID;
     if (!error && (!r->active || !r->tx_initialized || !r->data_tx->active ||
-        !s->channel.configured || !s->channel.monitor)) error=MT_INVALID;
+        !s->channel.configured || (!s->channel.monitor && !s->station_context))) error=MT_INVALID;
     /* A platform disarm/removal means MMIO may already be inaccessible.
      * Revoke here, leave the platform lifecycle path to fence DMA. */
     if (error && !r->active) {s->ready=0;s->station_context=0;if (!s->error) s->error=error;return error;}
@@ -140,6 +140,19 @@ int mt_radio_channel(mt_radio_session *s,uint32_t primary,uint32_t center,uint32
     error=mt_channel_monitor(&s->channel,primary,center,width);
     return s->channel.fault ? fail(s,error) : error;
 }
+int mt_radio_set_awdl_enabled(mt_radio_session *s,uint32_t enabled) {
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_context || enabled>1) return MT_INVALID;
+    if (s->channel.monitor==enabled) return MT_OK;
+    if (s->runtime->data_tx->inflight) return MT_PENDING;
+    if (enabled) {
+        error=mt_channel_monitor(&s->channel,s->channel.primary,s->channel.center,s->channel.width);
+    } else {
+        error=mt_channel_monitor_stop(&s->channel);
+    }
+    return s->channel.fault ? fail(s,error) : error;
+}
 static int interface_command(mt_mcu_runtime *r,uint32_t id,const uint8_t *request,uint32_t size) {
     /* The BASIC and RLM commands have the same ID. Each needs its own successful reply. */
     uint32_t status=0xffffffffu;
@@ -187,6 +200,7 @@ static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     if (!any || (shared && (!different || !permanent || (s->nic.mac[0]&1u)))) return MT_INVALID;
     error=live(s);
     if (error) return error;
+    if (!s->channel.monitor) return MT_INVALID;
     if (shared && (s->channel.width!=20 || !s->nic.nss || s->nic.nss>2 ||
         !mt_channel_permits_tx(&s->channel))) return MT_INVALID;
     if (s->runtime->data_tx->inflight) return MT_PENDING;
@@ -215,6 +229,7 @@ int mt_radio_receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
         return MT_INVALID;
     error=mt_radio_service(s,16,&consumed);
     if (error && error!=MT_PENDING) return error;
+    if (!s->channel.monitor) return MT_PENDING;
     error=mt_runtime_station_receive(s->runtime,scratch,sc,s->fcs,
         s->station_context ? s->nic.nss : 0,out,capacity,length);
     if (s->runtime->mcu.fault || s->runtime->rx.fault || s->runtime->data_rx.fault)

@@ -20,6 +20,7 @@ struct Fake {
   std::deque<Bytes> receive;
   Bytes own;int address_pending=0,address_calls=0;bool reject_address=false;
   bool station_context=false;Bytes last_address;
+  int monitor_calls=0,reject_monitor_at=0;
   uint32_t address_width=20;
   std::vector<uint32_t> tx_channels;
   Reply call(uint32_t op,std::span<const uint8_t> input={}) {
@@ -35,6 +36,16 @@ struct Fake {
       else {
         own.assign(input.begin()+4,input.begin()+10);
       }
+    }
+    if(op==AwdlMonitor) {
+      ++monitor_calls;
+      const bool resume=monitor_calls==2;
+      const auto expected=awdl_monitor_request(resume);
+      if(!station_context || own.empty() || monitor_calls>2 ||
+          !std::equal(input.begin(),input.end(),expected.begin(),expected.end()))
+        throw std::runtime_error("bad AWDL monitor request");
+      if(!resume || reject_monitor_at==monitor_calls)put32(p,20,0);
+      if(reject_monitor_at==monitor_calls)put32(p,8,uint32_t(-1));
     }
     if(op==Channel) {
       if(forever || pending>0) {put32(p,8,uint32_t(-3));if(!needs_poll)--pending;}
@@ -89,6 +100,8 @@ void codec_tests(){
   c.country={'c','n'};rejects([&]{start_request(bundle,c);},"country canonical form");
   check(address_request(address)==Bytes({1,0,0,0,2,3,4,5,6,7,0,0}),"ADDRESS exact ABI bytes");
   check(address_request(address,true)==Bytes({2,0,0,0,2,3,4,5,6,7,1,0}),"station ADDRESS exact v2 ABI bytes");
+  check(awdl_monitor_request(false)==Bytes({1,0,0,0,0,0,0,0}) &&
+        awdl_monitor_request(true)==Bytes({1,0,0,0,1,0,0,0}),"AWDL monitor exact ABI bytes");
   rejects([&]{address_request(Bytes(6),true);},"station rejects zero AWDL identity");
   rejects([&]{address_request(Bytes(6));},"zero identity denied");
   rejects([&]{address_request(Bytes({1,2,3,4,5,6}));},"multicast identity denied");
@@ -100,6 +113,7 @@ void station_tests(){
   const auto running=[]{return false;};
   const std::chrono::milliseconds budget{200};
   rejects([&]{Bridge invalid(device,6,running,budget,false,nullptr,true,events);},"station requires a fixed channel");
+  rejects([&]{Bridge invalid(device,6,running,budget,true,nullptr,false,events,{},true);},"probe requires a station");
   Bridge legacy(device,6,running,budget,true,nullptr,false,events);
   command(legacy,RADIO_LINK_SET_ADDRESS,mac);
   check(device.last_address==address_request(mac) && events.str().empty(),"fixed channel alone retains v1 without station marker");
@@ -113,7 +127,8 @@ void station_tests(){
   station.reject_address=false;station.address_pending=2;
   command(bridge,RADIO_LINK_SET_ADDRESS,mac);
   check(station.address_calls==4 && station.last_address==v2 && station.own==mac,"pending requests retry the same v2 identity");
-  check(events.str()=="MT7925 station context ready (unassociated)\n","only success logs one station marker without an address");
+  check(!station.monitor_calls && events.str()=="MT7925 station context ready (unassociated)\n",
+        "normal station setup does not toggle the monitor");
   command(bridge,RADIO_LINK_TX,packet());
   check(station.tx_count==1,"acknowledged station leaves monitor TX usable");
   rejects([&]{command(bridge,RADIO_LINK_SET_CHANNEL,{44});},"station refuses to change channel");
@@ -131,6 +146,23 @@ void station_tests(){
     check(log.str()=="MT7925 station context ready (unassociated)\n","matching 5 GHz station reports ready");
     command(shared,RADIO_LINK_TX,packet());
     check(band.tx_channels==std::vector<uint32_t>({channel}),"AWDL remains on the same 5 GHz channel");
+  }
+  for(int failing_call:{0,1,2}) {
+    Fake trial;trial.station_context=true;trial.channel=149;trial.reject_monitor_at=failing_call;
+    std::ostringstream log;
+    Bridge probe(trial,149,running,budget,true,nullptr,true,log,{},true);
+    if(failing_call) {
+      rejects([&]{command(probe,RADIO_LINK_SET_ADDRESS,mac);},"pause or resume error surfaces");
+      check(trial.monitor_calls==failing_call && log.str().empty(),"failed transition cannot report ready");
+      rejects([&]{command(probe,RADIO_LINK_TX,packet());},"failed transition does not authorize TX");
+      check(!trial.tx_count,"failed transition sends no frames");
+    } else {
+      command(probe,RADIO_LINK_SET_ADDRESS,mac);
+      command(probe,RADIO_LINK_SET_ADDRESS,mac);
+      check(trial.monitor_calls==2 && trial.channel==149,"probe runs once at the fixed channel");
+      check(log.str().starts_with("MT7925 AWDL monitor paused and resumed on the same station channel\n"),
+            "only a completed transition is reported");
+    }
   }
 }
 void bridge_tests(){

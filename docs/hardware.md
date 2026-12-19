@@ -23,6 +23,9 @@ The [driver](../driver/mt7925/radio_session.c) first assigns the random AWDL add
 
 After allocating the second interface, the driver sends a separate [radio link management command](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt7925/mcu.c#L2639-L2654) with the monitor's approved 20 MHz channel, band and the card's stream count. Sending this before router association is experimental. A missing, late or negative firmware reply stops setup. The driver rejects address collisions and channel changes. The helper requires a successful version 2 address request and never retries with version 1. The original dedicated driver rejects that request. The normal version 1 transaction is unchanged.
 
+
+With the matching experimental driver and helper, add `-CheckAwdlPause` to a bounded `-StationContext` session to test pausing and resuming the AWDL monitor on the same channel. The driver waits for an empty transmit queue before disabling the sniffer and restoring the station receive filter. It keeps the station context and DMA generation alive. The helper requests a resume before publishing AWDL readiness. The result is logged in `radio.err`. A failed firmware transition or a closed device handle still takes the full shutdown path. This transition and router association have yet to be verified on hardware.
+
 ### Offline verification
 
 With Python 3.11 and Clang on the path, run these from the repository root.

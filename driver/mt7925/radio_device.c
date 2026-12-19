@@ -19,7 +19,7 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
 }
 static void reply(mt_radio_device *d,int result,uint32_t token,uint32_t bytes,uint8_t *out) {
     mt_radio_session *s=&d->session;
-    uint32_t i,ready=s->ready && d->runtime->active && !s->stopped && !s->error;
+    uint32_t i,ready=s->ready && s->channel.monitor && d->runtime->active && !s->stopped && !s->error;
     for (i=0;i<MT_RADIO_REPLY_BYTES;++i) out[i]=0;
     put32(out,MT_RADIO_REPLY_BYTES);put32(out+4,1);put32(out+8,(uint32_t)result);
     put32(out+12,(uint32_t)s->error);put32(out+16,(uint32_t)s->stop_error);
@@ -40,7 +40,7 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
     int result=MT_INVALID;
     if (length) *length=0;
     if (!d || !d->runtime || !d->chip || !out || !length || capacity<MT_RADIO_REPLY_BYTES ||
-        (size && !in) || op<MT_RADIO_START || op>MT_RADIO_DIAGNOSTICS) return MT_INVALID;
+        (size && !in) || op<MT_RADIO_START || op>MT_RADIO_AWDL) return MT_INVALID;
     if (op==MT_RADIO_DIAGNOSTICS) {
         const mt_pcie_mcu *m=&d->runtime->mcu;
         if (size || capacity<MT_RADIO_DIAGNOSTIC_BYTES) return MT_INVALID;
@@ -142,6 +142,9 @@ int mt_radio_request(mt_radio_device *d,uint32_t op,const uint8_t *in,uint32_t s
         if (get32(in)==1 && !in[10]) result=mt_radio_set_address(&d->session,in+4);
         else if (get32(in)==2 && in[10]==1) result=mt_radio_set_address_with_station(&d->session,in+4);
         else return MT_INVALID;
+    } else if (op==MT_RADIO_AWDL) {
+        if (size!=8 || get32(in)!=1 || get32(in+4)>1) return MT_INVALID;
+        result=mt_radio_set_awdl_enabled(&d->session,get32(in+4));
     } else if (op==MT_RADIO_TX) {
         if (size<16 || size>16+MT_TX_PAYLOAD_MAX || get32(in)!=1 || get32(in+12)!=size-16) return MT_INVALID;
         result=mt_radio_transmit(&d->session,in+16,size-16,get32(in+4),get32(in+8),&token);

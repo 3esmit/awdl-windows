@@ -220,6 +220,88 @@ static void failed_command(unsigned index, int response) {
     CHECK(calls == index);
 }
 
+static int monitor_command(void *ctx, uint32_t cmd, const uint8_t *p, uint32_t len,
+                           int wait, uint32_t *status) {
+    static const uint8_t disable[] = {0,0,0,0, 0,0,8,0, 0,0,0,0};
+    static const uint8_t enable[] = {0,0,0,0, 0,0,8,0, 1,0,0,0};
+    static const uint8_t channel[] = {0,0,0,0, 1,0,16,0, 0,0,1,0, 6,0,6,0, 1,0,0,0};
+    CHECK(ctx == &radio && wait == 1 && status);
+    ++calls;
+    CHECK(calls <= 5 && radio.session.station_context && runtime.active);
+    CHECK(radio.session.channel.monitor == (calls <= 2));
+    if (calls == 2 || calls == 5) {
+        uint8_t filter[72] = {0};
+        filter[4] = 12; filter[6] = 68; filter[15] = 0x80;
+        if (calls == 5) filter[12] = 0x60;
+        CHECK(cmd == (MT_MCU_UNI | 8u) && len == sizeof filter && !memcmp(p, filter, len));
+    } else {
+        const uint8_t *expected = calls == 1 ? disable : calls == 3 ? enable : channel;
+        CHECK(cmd == (MT_MCU_UNI | 0x24u));
+        CHECK(len == (calls == 4 ? sizeof channel : sizeof enable));
+        CHECK(!memcmp(p, expected, len));
+    }
+    if (calls == fail_at && failure == MT_FW_TIMEOUT) return MT_FW_TIMEOUT;
+    if (calls == fail_at && failure == MISSING_STATUS) return MT_OK;
+    *status = calls == fail_at ? 1 : 0;
+    return MT_OK;
+}
+
+static void awdl_switch(unsigned at, int response) {
+    const uint8_t pause[] = {1,0,0,0, 0,0,0,0}, resume[] = {1,0,0,0, 1,0,0,0};
+    const uint8_t invalid[] = {1,0,0,0, 2,0,0,0};
+    uint8_t channel[] = {1,0,0,0, 6,0,0,0, 6,0,0,0, 20,0,0,0};
+    static const uint8_t frame[24] = {0xd0};
+    uint32_t size, token = 0;
+    int error = response == MISSING_STATUS ? MT_FW_PROTOCOL : response;
+    reset();
+    request(MT_RADIO_AWDL, pause, sizeof pause, MT_INVALID);
+    CHECK(!calls && radio.session.channel.monitor);
+    request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_OK);
+    CHECK(calls == 4);
+    calls = 0;
+    runtime.firmware.send = monitor_command;
+    fail_at = at;
+    failure = response;
+    CHECK(mt_radio_request(&radio, MT_RADIO_AWDL, invalid, sizeof invalid, reply, sizeof reply, &size) == MT_INVALID);
+    CHECK(!size && !calls);
+    tx.inflight = 1;
+    request(MT_RADIO_AWDL, pause, sizeof pause, MT_PENDING);
+    CHECK(!calls && word(20) == 1 && word(56) == 1);
+    tx.inflight = 0;
+    request(MT_RADIO_AWDL, resume, sizeof resume, MT_OK);
+    CHECK(!calls && word(20) == 1);
+    request(MT_RADIO_AWDL, pause, sizeof pause, at && at <= 2 ? error : MT_OK);
+    if (!at || at > 2) {
+        CHECK(calls == 2 && !word(20) && !word(28));
+        CHECK(radio.session.station_context && radio.session.ready && runtime.active && tx.active);
+        CHECK(!radio.session.channel.monitor && radio.session.channel.configured);
+        CHECK(mt_radio_transmit(&radio.session, frame, sizeof frame, 0, 0, &token) == MT_INVALID);
+        CHECK(!mt_channel_permits_tx(&radio.session.channel));
+        request(MT_RADIO_STATUS, NULL, 0, MT_OK);
+        CHECK(!word(20) && word(44) == 6);
+        request(MT_RADIO_AWDL, pause, sizeof pause, MT_OK);
+        request(MT_RADIO_ADDRESS, v2, sizeof v2, MT_INVALID);
+        request(MT_RADIO_CHANNEL, channel, sizeof channel, MT_OK);
+        channel[4] = channel[8] = 11;
+        request(MT_RADIO_CHANNEL, channel, sizeof channel, MT_INVALID);
+        CHECK(calls == 2 && word(44) == 6);
+        request(MT_RADIO_AWDL, resume, sizeof resume, at ? error : MT_OK);
+    }
+    if (at) {
+        CHECK(calls == at && word(12) == (uint32_t)error && !word(20) && word(28));
+        CHECK(!radio.session.station_context && !runtime.active && !tx.active);
+        request(MT_RADIO_AWDL, resume, sizeof resume, MT_INVALID);
+        CHECK(calls == at);
+        return;
+    }
+    CHECK(calls == 5 && word(20) && !word(28) && word(44) == 6);
+    CHECK(radio.session.station_context && tx.active && mt_channel_permits_tx(&radio.session.channel));
+    request(MT_RADIO_AWDL, resume, sizeof resume, MT_OK);
+    CHECK(calls == 5);
+    request(MT_RADIO_STOP, NULL, 0, MT_OK);
+    CHECK(calls == 5 && !radio.session.station_context && !runtime.active && !tx.active);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -301,10 +383,14 @@ int main(void) {
         channel_context(149, 2, nss);
     }
     rejected();
+    awdl_switch(0, 0);
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);
         failed_command(i, MISSING_STATUS);
+        awdl_switch(i, MT_FW_PROTOCOL);
+        awdl_switch(i, MT_FW_TIMEOUT);
+        awdl_switch(i, MISSING_STATUS);
     }
     return 0;
 }

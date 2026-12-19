@@ -140,9 +140,17 @@ int mt_channel_apply(mt_channel_control *c) {
     if (!error) c->configured=1;
     return error;
 }
+static int set_monitor_filter(mt_channel_control *c,int monitor) {
+    /* The ordinary station filter excludes control frames and other BSSes.
+     * The monitor needs both, on the same hardware band. */
+    uint8_t filter[72]={0};
+    put16(filter+4,12);put16(filter+6,68);
+    put32(filter+12,monitor ? 0x80000060u : 0x80000000u);
+    return command(c,8,filter,sizeof(filter));
+}
 int mt_channel_monitor(mt_channel_control *c,uint32_t primary,uint32_t center,uint32_t width) {
     static const uint8_t enable[12]={0,0,0,0,0,0,8,0,1,0,0,0};
-    uint8_t config[20],filter[72];
+    uint8_t config[20];
     uint32_t i,flags;
     int error;
     if (!live(c) || !c->configured || !geometry(c,primary,center,width,&flags)) return MT_INVALID;
@@ -154,9 +162,7 @@ int mt_channel_monitor(mt_channel_control *c,uint32_t primary,uint32_t center,ui
     else {
         error=command(c,0x24,enable,12);
         if (!error) error=command(c,0x24,config,20);
-        for (i=0;i<72;++i) filter[i]=0;
-        put16(filter+4,12);put16(filter+6,68);put32(filter+12,0x80000060u);
-        if (!error) error=command(c,8,filter,72);
+        if (!error) error=set_monitor_filter(c,1);
     }
     if (!error) {c->monitor=1;c->primary=primary;c->center=center;c->width=width;}
     return error;
@@ -166,6 +172,7 @@ int mt_channel_monitor_stop(mt_channel_control *c) {
     int error;
     if (!live(c) || !c->monitor) return MT_INVALID;
     error=command(c,0x24,disable,12);
+    if (!error) error=set_monitor_filter(c,0);
     if (!error) c->monitor=0;
     return error;
 }

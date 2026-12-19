@@ -95,6 +95,7 @@ template<class Driver> class Bridge {
   uint32_t primary_;
   bool fixed_channel_;
   bool station_context_;
+  bool check_awdl_pause_;
   std::ostream& events_;
   std::array<uint8_t,6> source_{}, bssid_{};
   bool identity_=false;
@@ -122,15 +123,31 @@ template<class Driver> class Bridge {
       backpressure_pause();
     }
   }
+  void check_monitor_transition() {
+    // Keep POLL out until the monitor is restored. The daemon has not yet
+    // published its source address or queued a transmit in this trial.
+    std::lock_guard lock(io_);
+    const auto paused=driver_.call(AwdlMonitor,awdl_monitor_request(false));
+    if(paused.result || paused.ready || paused.stopped || paused.error || paused.stop_error ||
+        !paused.published || paused.quiescent || paused.primary!=primary_ || paused.center!=primary_ || paused.width!=20)
+      throw std::runtime_error("MT7925 AWDL monitor pause failed");
+    const auto resumed=driver_.call(AwdlMonitor,awdl_monitor_request(true));
+    healthy(resumed);
+    if(resumed.result || resumed.primary!=primary_ || resumed.center!=primary_ || resumed.width!=20)
+      throw std::runtime_error("MT7925 AWDL monitor resume failed");
+    events_<<"MT7925 AWDL monitor paused and resumed on the same station channel"<<std::endl;
+  }
 public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
          FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr,
-         Bytes router_ssid={}):
-    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),events_(events),
+         Bytes router_ssid={},bool check_awdl_pause=false):
+    driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),
+    check_awdl_pause_(check_awdl_pause),events_(events),
     stopping_(std::move(stopping)),budget_(budget),capture_(capture),router_(std::move(router_ssid)){
     if(station_context_ && !fixed_channel_)throw std::runtime_error("--station-context requires --fixed-channel");
     if(router_.enabled() && !station_context_)throw std::runtime_error("--check-router requires --station-context");
+    if(check_awdl_pause_ && !station_context_)throw std::runtime_error("--check-awdl-pause requires --station-context");
   }
   Reply start(const Bytes& request) {
     auto r=call(Start,request);healthy(r);
@@ -202,6 +219,7 @@ public:
       if(station_context_) {
         if(reply.primary!=primary_ || reply.center!=primary_ || reply.width!=20)
           throw std::runtime_error("station channel differs from the fixed AWDL channel");
+        if(check_awdl_pause_ && !identity_)check_monitor_transition();
         events_<<"MT7925 station context ready (unassociated)"<<std::endl;
       }
       std::lock_guard lock(policy_);std::copy(p.begin(),p.end(),source_.begin());identity_=true;
