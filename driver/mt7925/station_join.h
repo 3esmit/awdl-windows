@@ -5,6 +5,8 @@
 
 #define MT_STATION_REQUEST_BYTES 96u
 #define MT_STATION_RESPONSE_BYTES 2304u
+#define MT_STATION_EAPOL_ETH_BYTES 1514u
+#define MT_STATION_EAPOL_MPDU_BYTES (MT_STATION_EAPOL_ETH_BYTES+18u)
 
 enum mt_station_phase {
     MT_STATION_IDLE=0, MT_STATION_AUTH_READY, MT_STATION_AUTH_SENT,
@@ -30,4 +32,12 @@ MT_API void mt_station_join_sent(mt_station_join *,const uint8_t *,uint32_t);
 /* Accept only the intended reply from the selected AP, at the expected stage.
  * Returns nonzero for a response owned by the station, including an AP refusal. */
 MT_API int mt_station_join_observe(mt_station_join *,const uint8_t *record,uint32_t bytes);
+
+/* Only clear, directed EAPOL-Key frames are eligible on the closed port.
+ * Windows owns the handshake. The driver transports its opaque key data. */
+int mt_station_eapol_payload(const uint8_t *,uint32_t);
+MT_API uint32_t mt_station_eapol_encode(const mt_station_join *,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity);
+MT_API uint32_t mt_station_eapol_decode(const mt_station_join *,const uint8_t *record,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity);
 #endif

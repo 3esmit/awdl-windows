@@ -143,20 +143,27 @@ void mt_station_join_sent(mt_station_join *j,const uint8_t *p,uint32_t bytes) {
         copy(j->request,p+24,bytes-24);
     }
 }
-int mt_station_join_observe(mt_station_join *j,const uint8_t *record,uint32_t bytes) {
-    const uint8_t *frame,*body;
-    uint32_t rt,fcs,fc,raw_aid;
-    if (!j || !record || bytes<22+30 || le32(record)!=2 || le32(record+4)!=bytes-8 ||
-        (j->phase!=MT_STATION_AUTH_SENT && j->phase!=MT_STATION_ASSOC_SENT)) return 0;
-    rt=le16(record+10);
-    if (rt!=14 || le32(record+8)!=(rt<<16) || le32(record+12)!=10 ||
+static const uint8_t *station_frame(const mt_station_join *j,const uint8_t *record,uint32_t *bytes) {
+    const uint32_t header=22;
+    uint32_t fcs;
+    if (!record || *bytes<header+24 || le32(record)!=2 || le32(record+4)!=*bytes-8 ||
+        le32(record+8)!=(14u<<16) || le32(record+12)!=10 ||
         (record[16]&~0x10u) || le16(record+18)!=5000+5*j->channel || le16(record+20)!=0x100) return 0;
     fcs=(record[16]&0x10u) ? 4u : 0;
-    frame=record+8+rt;bytes-=8+rt;
-    if (bytes<30+fcs || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
+    if (*bytes<header+24+fcs) return 0;
+    *bytes-=header+fcs;
+    return record+header;
+}
+
+int mt_station_join_observe(mt_station_join *j,const uint8_t *record,uint32_t bytes) {
+    const uint8_t *frame,*body;
+    uint32_t fc,raw_aid;
+    if (!j || (j->phase!=MT_STATION_AUTH_SENT && j->phase!=MT_STATION_ASSOC_SENT)) return 0;
+    frame=station_frame(j,record,&bytes);
+    if (!frame || bytes<30 || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
         !equal(frame+10,j->bssid,6) || !equal(frame+16,j->bssid,6)) return 0;
     fc=le16(frame)&~0x0800u; /* An AP may retry the same reply. */
-    body=frame+24;bytes-=24+fcs;
+    body=frame+24;bytes-=24;
     if (j->phase==MT_STATION_AUTH_SENT) {
         if (fc!=0xb0 || le16(body)!=0 || le16(body+2)!=2) return 0;
         if (bytes>sizeof(j->response)) return 0;
@@ -179,4 +186,52 @@ int mt_station_join_observe(mt_station_join *j,const uint8_t *record,uint32_t by
         j->phase=j->status ? MT_STATION_REFUSED : MT_STATION_ASSOCIATED;
     }
     return 1;
+}
+
+static const uint8_t eapol_llc[]={0xaa,0xaa,3,0,0,0,0x88,0x8e};
+
+static int eapol_key(const uint8_t *p,uint32_t bytes) {
+    return bytes>4 && bytes<=MT_STATION_EAPOL_ETH_BYTES-14u && p[0]>=1 && p[0]<=3 &&
+        p[1]==3 && ((uint32_t)p[2]<<8|p[3])==bytes-4;
+}
+
+int mt_station_eapol_payload(const uint8_t *p,uint32_t bytes) {
+    return bytes>sizeof(eapol_llc) && equal(p,eapol_llc,sizeof(eapol_llc)) &&
+        eapol_key(p+sizeof(eapol_llc),bytes-sizeof(eapol_llc));
+}
+
+uint32_t mt_station_eapol_encode(const mt_station_join *j,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity) {
+    if (!j || j->phase!=MT_STATION_ASSOCIATED || sequence>4095 || !ethernet || !out ||
+        bytes<14 || bytes>MT_STATION_EAPOL_ETH_BYTES || capacity<bytes+18 ||
+        !equal(ethernet,j->bssid,6) || !equal(ethernet+6,j->local,6) ||
+        ethernet[12]!=0x88 || ethernet[13]!=0x8e || !eapol_key(ethernet+14,bytes-14)) return 0;
+    for (uint32_t i=0;i<24;++i) out[i]=0;
+    put16(out,0x0108); /* Data, To DS. The selected BSSID is also the EAPOL recipient. */
+    copy(out+4,j->bssid,6);copy(out+10,j->local,6);copy(out+16,j->bssid,6);
+    put16(out+22,sequence<<4);
+    copy(out+24,eapol_llc,sizeof(eapol_llc));
+    copy(out+32,ethernet+14,bytes-14);
+    return bytes+18;
+}
+
+uint32_t mt_station_eapol_decode(const mt_station_join *j,const uint8_t *record,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity) {
+    const uint8_t *frame;
+    uint32_t fc,header,payload;
+    if (!j || j->phase!=MT_STATION_ASSOCIATED || !ethernet) return 0;
+    frame=station_frame(j,record,&bytes);
+    if (!frame || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
+        !equal(frame+10,j->bssid,6) || !equal(frame+16,j->bssid,6)) return 0;
+    fc=le16(frame)&~(0x0800u|0x2000u); /* Retry and More Data do not change the payload. */
+    if (fc!=0x0208 && fc!=0x0288) return 0;
+    header=fc==0x0288 ? 26u : 24u;
+    if (bytes<=header+sizeof(eapol_llc) || (header==26 && (frame[24]&0x80u)) ||
+        !mt_station_eapol_payload(frame+header,bytes-header)) return 0;
+    payload=bytes-header-sizeof(eapol_llc);
+    if (capacity<14+payload) return 0;
+    copy(ethernet,j->local,6);copy(ethernet+6,j->bssid,6);
+    ethernet[12]=0x88;ethernet[13]=0x8e;
+    copy(ethernet+14,frame+header+sizeof(eapol_llc),payload);
+    return 14+payload;
 }

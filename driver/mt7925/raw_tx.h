@@ -57,8 +57,8 @@ MT_API int mt_tx_encode(const uint8_t *,uint32_t,uint64_t payload_address,
     uint8_t *,uint32_t capacity);
 MT_API int mt_raw_tx_submit(mt_raw_tx *,const uint8_t *,uint32_t,
     uint32_t wcid,uint32_t rate_table,uint32_t no_ack,uint32_t *token);
-/* Kernel station control only. Uses the station's peer WCID and OMAC
- * for initial authentication and association management frames. */
+/* Kernel station control only. Uses the station's peer WCID and OMAC for
+ * authentication, association and directed EAPOL before key installation. */
 MT_API int mt_raw_tx_submit_station(mt_raw_tx *,const uint8_t *,uint32_t,uint32_t rate_table,uint32_t *token);
 /* Completion index must be read from this generation's data TX queue. The
  * platform read barrier precedes that read; this function also fences memory.

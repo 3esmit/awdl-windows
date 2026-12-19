@@ -45,6 +45,7 @@ int mt_radio_stop(mt_radio_session *s) {
     s->channel.monitor=0;s->channel.configured=0;
     s->survey_observer=0;s->survey_context=0;s->survey_skip=0;s->channel.surveying=0;
     s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_tx_pending=0;s->station_rx_skip=0;
+    s->eapol_receiver=0;s->eapol_context=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -305,6 +306,27 @@ int mt_radio_station_cancel(mt_radio_session *s) {
     s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_rx_skip=0;
     return MT_OK;
 }
+
+void mt_radio_station_set_eapol_receiver(mt_radio_session *s,mt_radio_eapol_receiver receiver,void *context) {
+    s->eapol_receiver=receiver;
+    s->eapol_context=receiver ? context : 0;
+}
+
+int mt_radio_station_send_eapol(mt_radio_session *s,const uint8_t *packet,uint32_t size) {
+    uint8_t frame[MT_STATION_EAPOL_MPDU_BYTES];
+    uint32_t bytes,token;
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_bound || !mt_channel_permits_station(&s->channel)) return MT_INVALID;
+    bytes=mt_station_eapol_encode(&s->join,(uint16_t)s->station_sequence,packet,size,frame,sizeof(frame));
+    if (!bytes) return MT_INVALID;
+    if (station_tx_busy(s)) return MT_PENDING;
+    error=mt_raw_tx_submit_station(s->runtime->data_tx,frame,bytes,s->join.rate_table,&token);
+    if (error) return s->runtime->data_tx->fault ? fail(s,error) : error;
+    s->station_tx_pending=1;s->station_token=token;
+    s->station_sequence=(s->station_sequence+1u)&4095u;
+    return MT_OK;
+}
 static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     uint32_t i,any=0,different=0,permanent=0;
     int error;
@@ -358,6 +380,13 @@ int mt_radio_survey_end(mt_radio_session *s) {
     error=mt_channel_survey(&s->channel,0);
     return s->channel.fault ? fail(s,error) : error;
 }
+static int station_eapol_received(mt_radio_session *s,const uint8_t *record,uint32_t bytes) {
+    uint8_t packet[MT_STATION_EAPOL_ETH_BYTES];
+    uint32_t length=mt_station_eapol_decode(&s->join,record,bytes,packet,sizeof(packet));
+    if (length && s->eapol_receiver) s->eapol_receiver(s->eapol_context,packet,length);
+    return length!=0;
+}
+
 static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
     uint8_t *out,uint32_t capacity,uint32_t *length,int station) {
     uint32_t consumed,tail;
@@ -380,7 +409,8 @@ static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
     }
     if (tail!=s->runtime->data_rx.tail) {
         if (s->station_rx_skip) --s->station_rx_skip;
-        else if (!error && mt_station_join_observe(&s->join,out,*length)) {
+        else if (!error && (mt_station_join_observe(&s->join,out,*length) ||
+                            (s->join.phase==MT_STATION_ASSOCIATED && station_eapol_received(s,out,*length)))) {
             *length=0;
             return MT_PENDING;
         }

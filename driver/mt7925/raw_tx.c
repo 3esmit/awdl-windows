@@ -5,6 +5,7 @@
  * additions. See SOURCES.md for the pinned upstream revision.
  */
 #include "raw_tx.h"
+#include "station_join.h"
 static uint32_t get16(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8;}
 static uint32_t get32(const uint8_t *p) {return get16(p)|get16(p+2)<<16;}
 static void put16(uint8_t *p,uint32_t v) {p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
@@ -22,9 +23,10 @@ static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
      * null/control frames and unsupported header forms rather than guessing. */
     if ((fc&0x4403u) || (get16(frame+22)&15u)) return MT_INVALID;
     if (station) {
-        if ((fc!=0xb0u && fc!=0) || (frame[4]&1u) || (frame[10]&1u) ||
+        if ((fc!=0xb0u && fc!=0 && fc!=0x0108u) || (frame[4]&1u) || (frame[10]&1u) ||
             (fc==0xb0u && (size!=30 || get16(frame+24) || get16(frame+26)!=1 || get16(frame+28))) ||
-            (fc==0 && (size<32 || get16(frame+24)!=0x11u))) return MT_INVALID;
+            (fc==0 && (size<32 || get16(frame+24)!=0x11u)) ||
+            (fc==0x0108u && !mt_station_eapol_payload(frame+24,size-24))) return MT_INVALID;
         for (i=0;i<6;++i) if (frame[4+i]!=frame[16+i]) return MT_INVALID;
     } else {
         if (!((type==0 && sub==13) || (type==2 && (sub==0 || sub==8)))) return MT_INVALID;
@@ -42,8 +44,9 @@ static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
     if (size<header) return MT_INVALID;
     seq=get16(frame+22)>>4;multicast=frame[4]&1u;
     for (i=0;i<MT_TXWI_BYTES;++i) out[i]=0;
-    /* CT format0: ordinary DATA uses WMM0 AC_BE (AC01); others retain ALTX0. */
-    put32(out,((type==2u && sub==0u)?0x02000000u:0x20000000u)|(size+32u));
+    /* Station EAPOL uses ALTX0, like station management traffic. In particular
+     * it does not borrow the monitor's WMM0 data queue. */
+    put32(out,((!station && type==2u && sub==0u)?0x02000000u:0x20000000u)|(size+32u));
     put32(out+4,0x80008000u|(header/2u)<<16|tid<<21|wcid|(station ? MT_STATION_OMAC<<25 : 0));
     put32(out+8,type<<4|sub);
     put32(out+12,0x90007800u|seq<<16|multicast<<4|(no_ack||multicast?1u:0u));

@@ -25,6 +25,7 @@ typedef struct mt_radio_rx_snapshot {
     uint32_t values[3];
 } mt_radio_rx_snapshot;
 typedef void (*mt_radio_survey_observer)(void *,const uint8_t *,uint32_t);
+typedef void (*mt_radio_eapol_receiver)(void *,const uint8_t *,uint32_t);
 typedef struct mt_radio_session {
     mt_mcu_runtime *runtime;
     mt_chip *chip;
@@ -46,6 +47,8 @@ typedef struct mt_radio_session {
     void *survey_context;
     uint32_t survey_skip;
     mt_station_join join;
+    mt_radio_eapol_receiver eapol_receiver;
+    void *eapol_context;
     uint32_t station_bound, station_sequence, station_tx_pending, station_token, station_rx_skip;
 } mt_radio_session;
 /* Caller-owned zeroed, stable, nonpaged session. Serialized at passive level
@@ -110,6 +113,11 @@ MT_API int mt_radio_station_begin(mt_radio_session *,const uint8_t bssid[6],cons
 MT_API int mt_radio_station_step(mt_radio_session *);
 MT_API int mt_radio_station_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
 MT_API int mt_radio_station_cancel(mt_radio_session *);
+/* Driver-internal controlled-port traffic only. Outgoing bytes are accepted
+ * only for the current bound peer. The receiver gets an ephemeral Ethernet
+ * frame for the OS supplicant, under the existing radio serialization. */
+void mt_radio_station_set_eapol_receiver(mt_radio_session *,mt_radio_eapol_receiver,void *);
+MT_API int mt_radio_station_send_eapol(mt_radio_session *,const uint8_t *,uint32_t);
 /* WCID fixed to initialized monitor BSS WCID19. Policy checked on every submit;
  * token acceptance is not an over-air ACK or peer receipt. */
 MT_API int mt_radio_transmit(mt_radio_session *,const uint8_t *,uint32_t,
