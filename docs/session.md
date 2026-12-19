@@ -73,7 +73,7 @@ On the RustyFiles replacement shell, enable **Show AirDrop in dock network contr
 .\tools\Session.ps1 -Action Dock @session -ManagedStation -Channel 149
 ```
 
-The Wi-Fi watcher starts first. The network panel offers **Start AirDrop link** when the controller is listening. **Stop AirDrop link** releases the monitor and the virtual adapter while the Wi-Fi watcher keeps running. The usual Wi-Fi controls continue to use Windows' saved profiles. This lab controller expires after the configured session length, at most 10 minutes. It uses local synchronization events for the two dock requests. The dock passes no paths, Wi-Fi credentials, or command lines to the elevated controller.
+The Wi-Fi watcher starts first. The network panel offers **Start AirDrop link** when the controller is listening. **Stop AirDrop link** releases the monitor and the virtual adapter while the Wi-Fi watcher keeps running. The usual Wi-Fi controls continue to use Windows' saved profiles. The main Wi-Fi power switch turns off the whole card, including AirDrop. After switching Wi-Fi back on, use **Start AirDrop link** to start a new session. This lab controller expires after the configured session length, at most 10 minutes. It uses local synchronization events for the two dock requests. The dock passes no paths, Wi-Fi credentials, or command lines to the elevated controller.
 
 ## Check one router
 

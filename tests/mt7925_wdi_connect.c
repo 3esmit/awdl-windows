@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include "../driver/mt7925/managed/wdi_connect.h"
 #include "../driver/mt7925/managed/wdi_keys.h"
+#include "../driver/mt7925/managed/wdi_radio.h"
 #include "../driver/mt7925/managed/wificx_packet_ring.h"
 
 static const TLV_CONTEXT codec={0,WDI_VERSION_2_0_10};
@@ -198,6 +199,29 @@ static void expect_key_add(WDI_SET_ADD_CIPHER_KEYS_PARAMETERS *request,const UIN
     FreeGenerated(buffer);
 }
 
+static void radio_state(void)
+{
+    WDI_SET_RADIO_STATE_PARAMETERS request={0};
+    for (UINT8 value=0;value<=1;++value) {
+        UINT8 *input=NULL;
+        ULONG length=0;
+        BOOLEAN enabled=value==0;
+        UINT8 notice[MT_WDI_RADIO_NOTICE_BYTES];
+        WDI_INDICATION_RADIO_STATUS_PARAMETERS decoded={0};
+        request.SoftwareRadioState=value;
+        assert(GenerateWdiTaskSetRadioStateToIhv(&request,0,&codec,&length,&input)==NDIS_STATUS_SUCCESS);
+        assert(MtWdiRadioRequest(input,length,&enabled) && enabled==value);
+        assert(!MtWdiRadioRequest(input,length-1,&enabled));
+        input[4]=2;
+        assert(!MtWdiRadioRequest(input,length,&enabled));
+        FreeGenerated(input);
+        MtWdiRadioNotice(notice,enabled);
+        assert(ParseWdiIndicationRadioStatusFromIhv(sizeof(notice),notice,&codec,&decoded)==NDIS_STATUS_SUCCESS);
+        assert(decoded.RadioState.HardwareState && decoded.RadioState.SoftwareState==value);
+        CleanupParsedWdiIndicationRadioStatusFromIhv(&decoded);
+    }
+}
+
 static void cipher_keys(void)
 {
     UINT8 materials[2][MT_STATION_CCMP_BYTES]={{1},{2}};
@@ -323,8 +347,9 @@ int main(void)
     association_notice(WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER);
     reset_requests();
     disconnect_requests();
+    radio_state();
     cipher_keys();
     packet_rings();
-    puts("WiFiCx Connect, association, reset, disconnect, cipher-key and packet ring tests passed.");
+    puts("WiFiCx Connect, association, reset, disconnect, radio state, cipher-key and packet ring tests passed.");
     return 0;
 }

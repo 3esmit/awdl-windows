@@ -127,6 +127,9 @@ MT_API int mt_radio_station_cancel(mt_radio_session *);
 /* A local Wi-Fi disconnect only. The frame uses the current station and AP
  * from the live association, and is never exposed through the radio bridge. */
 int mt_radio_station_disconnect(mt_radio_session *,uint16_t reason);
+/* Managed, fixed-band station only. The platform owns the stop/restart fence. */
+int mt_radio_station_rf(mt_radio_session *,uint32_t enable);
+int mt_radio_station_power_off(mt_radio_session *);
 /* A validated, whole Windows request for the associated BSS. A changed key
  * invalidates the previous controlled-port authorization. */
 MT_API int mt_radio_station_change_keys(mt_radio_session *,const mt_station_key_change *,uint32_t count,int install);

@@ -220,6 +220,22 @@ static int interface_command(mt_mcu_runtime *r,uint32_t id,const uint8_t *reques
     int error=r->firmware.send(r->firmware.context,MT_MCU_UNI|id,request,size,1,&status);
     return error ? error : status ? MT_FW_PROTOCOL : MT_OK;
 }
+int mt_radio_station_rf(mt_radio_session *s,uint32_t enable) {
+    /* MT7925 UNI_BAND_CONFIG, RADIO_ENABLE TLV, on the only configured PHY.
+     * Wait for the firmware reply before advertising a new radio state. */
+    uint8_t request[12]={0,0,0,0,0,0,8,0};
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_context || enable>1u) return MT_INVALID;
+    request[8]=(uint8_t)enable;
+    return interface_command(s->runtime,8,request,sizeof(request));
+}
+int mt_radio_station_power_off(mt_radio_session *s) {
+    const int error=mt_radio_station_rf(s,0);
+    /* Even a negative or missing firmware reply must revoke TX and DMA. */
+    const int stop=mt_radio_stop(s);
+    return error ? error : stop;
+}
 static int update_device(mt_mcu_runtime *r,uint8_t index,const uint8_t mac[6]) {
     uint8_t request[16]={0,255,0,0,0,0,12,0,1,0,0,0,0,0,0,0};
     uint32_t i;

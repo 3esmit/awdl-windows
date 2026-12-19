@@ -4,6 +4,7 @@
 NTSTATUS MtCxConfigureDeviceInit(PWDFDEVICE_INIT init);
 NTSTATUS MtCxInitializeDevice(WDFDEVICE device);
 NTSTATUS MtCxPublishCapabilities(WDFDEVICE device, uint32_t primary, uint32_t streams);
+NTSTATUS MtSetManagedRadio(WDFDEVICE device, BOOLEAN enabled, BOOLEAN *changed);
 VOID MtCxEnableRadio(WDFDEVICE);
 VOID MtCxSuspendRadio(WDFDEVICE);
 VOID MtCxQuiesceTasks(WDFDEVICE device);

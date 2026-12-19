@@ -101,6 +101,7 @@ static VOID MtFreeResources(MT_DEVICE *ctx) {
      * generation still exists. Its WLAN observation must remain stale. */
     ctx->radio.session.station_generation=station_generation;
     ctx->station_luid=0;
+    ctx->software_radio_off=FALSE; /* A new PnP start initializes the radio again. */
 #endif
     RtlZeroMemory(&ctx->data_tx, sizeof(ctx->data_tx));
     ctx->powered = FALSE; ctx->writes_enabled = FALSE;
@@ -332,6 +333,77 @@ NTSTATUS MtRelease(WDFDEVICE device, WDFCMRESLIST translated) {
     return STATUS_SUCCESS;
 }
 
+#ifdef MT7925_WIFICX
+/* The PnP lifecycle and the local Windows radio switch use the same
+ * generation checks and the same firmware. Hold lifecycle_lock. */
+static int MtBootManagedRadio(WDFDEVICE device,MT_DEVICE *ctx,BOOLEAN resume)
+{
+    const mt_nic_caps *nic=&ctx->radio.session.nic;
+    const uint32_t previous_streams=nic->nss,previous_bands=nic->bands;
+    uint8_t previous_mac[6];
+    int error=MT_OK;
+    if (resume) {
+        RtlCopyMemory(previous_mac,nic->mac,sizeof(previous_mac));
+        error=mt_radio_station_rearm(&ctx->radio,&ctx->data_memory);
+    }
+    ctx->radio.managed_station=1;
+    ctx->radio.start_attempted=1;
+    if (!error) error=MtReadPlatform(device,&ctx->radio.platform);
+    if (!error && !resume) error=MtPrepareData(device);
+    if (!error) error=mt_radio_start_station(&ctx->radio.session,&ctx->chip,&ctx->runtime,
+        MtCxFirmware,MtCxFirmwareBytes,&MtCxRadioConfig,&ctx->radio.platform,
+        ctx->radio_scratch,sizeof(ctx->radio_scratch));
+    if (!error && resume && (previous_streams!=nic->nss || previous_bands!=nic->bands ||
+        RtlCompareMemory(previous_mac,nic->mac,sizeof(previous_mac))!=sizeof(previous_mac))) {
+        /* The existing NETADAPTER still describes the original station. */
+        (void)mt_radio_device_close(&ctx->radio,1);
+        error=MT_INVALID;
+    }
+    return error;
+}
+
+NTSTATUS MtSetManagedRadio(WDFDEVICE device,BOOLEAN enabled,BOOLEAN *changed)
+{
+    MT_DEVICE *ctx=MtGetDevice(device);
+    NTSTATUS status=STATUS_DEVICE_NOT_READY;
+    *changed=FALSE;
+    WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+    if (ctx->powered && ctx->prepared && !ctx->removed && !ctx->failed) {
+        if (ctx->software_radio_off==!enabled) {
+            if (!enabled || ctx->radio.session.ready) status=STATUS_SUCCESS;
+        } else {
+            int error;
+            ctx->writes_enabled=TRUE;
+            if (enabled) {
+                error=MtBootManagedRadio(device,ctx,TRUE);
+                if (!error) {
+                    error=mt_radio_station_rf(&ctx->radio.session,1);
+                    if (error) (void)mt_radio_device_close(&ctx->radio,1);
+                }
+            } else {
+                /* All RF clients share the physical switch. Old helpers may
+                 * close their handles later but cannot own the next generation. */
+                ctx->awdl_owner=NULL;
+                ctx->station_observer=NULL;
+                ctx->station_lease_until=0;
+                error=mt_radio_station_power_off(&ctx->radio.session);
+            }
+            ctx->writes_enabled=FALSE;
+            if (error) {
+                ctx->failed=TRUE;
+                status=STATUS_DEVICE_HARDWARE_ERROR;
+            } else {
+                ctx->software_radio_off=!enabled;
+                *changed=TRUE;
+                status=STATUS_SUCCESS;
+            }
+        }
+    }
+    WdfWaitLockRelease(ctx->lifecycle_lock);
+    return status;
+}
+#endif
+
 NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     MT_DEVICE *ctx = MtGetDevice(device);
     NTSTATUS status = STATUS_SUCCESS;
@@ -345,36 +417,18 @@ NTSTATUS MtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous) {
     else ctx->powered = TRUE;
 #ifdef MT7925_WIFICX
     if (NT_SUCCESS(status)) {
-        /* Let the class extension consume a station owned by the PnP
-         * device. An AWDL client's file handle cannot stop this generation. */
-        int error=MT_OK;
-        const mt_nic_caps *nic=&ctx->radio.session.nic;
-        uint8_t previous_mac[6];
-        const uint32_t previous_streams=nic->nss,previous_bands=nic->bands;
         resume=ctx->chip.attempted!=0;
-        if (resume) {
-            RtlCopyMemory(previous_mac,nic->mac,sizeof(previous_mac));
-            error=mt_radio_station_rearm(&ctx->radio,&ctx->data_memory);
-        }
-        ctx->radio.managed_station=1;
-        ctx->radio.start_attempted=1;
-        ctx->writes_enabled=TRUE;
-        if (!error) error=MtReadPlatform(device,&ctx->radio.platform);
-        if (!error && !resume) error=MtPrepareData(device);
-        if (!error) error=mt_radio_start_station(&ctx->radio.session,&ctx->chip,&ctx->runtime,
-            MtCxFirmware,MtCxFirmwareBytes,&MtCxRadioConfig,&ctx->radio.platform,
-            ctx->radio_scratch,sizeof(ctx->radio_scratch));
-        if (!error && resume && (previous_streams!=nic->nss || previous_bands!=nic->bands ||
-            RtlCompareMemory(previous_mac,nic->mac,sizeof(previous_mac))!=sizeof(previous_mac))) {
-            /* The existing NETADAPTER still describes the original station. */
-            (void)mt_radio_device_close(&ctx->radio,1);
-            error=MT_INVALID;
-        }
-        ctx->writes_enabled=FALSE;
-        if (error) {
-            ctx->failed = TRUE;
-            ctx->powered = FALSE;
-            status = STATUS_DEVICE_HARDWARE_ERROR;
+        /* Let the class extension consume a station owned by the PnP
+         * device. Keep a software-disabled radio fenced across sleep. */
+        if (!ctx->software_radio_off) {
+            ctx->writes_enabled=TRUE;
+            const int error=MtBootManagedRadio(device,ctx,resume);
+            ctx->writes_enabled=FALSE;
+            if (error) {
+                ctx->failed = TRUE;
+                ctx->powered = FALSE;
+                status = STATUS_DEVICE_HARDWARE_ERROR;
+            }
         }
     }
 #endif
@@ -518,7 +572,10 @@ static VOID MtStationObservation(MT_DEVICE *ctx,WDFREQUEST request,WDFFILEOBJECT
     if (!file || file==ctx->awdl_owner) {
         WdfRequestComplete(request,STATUS_ACCESS_DENIED);return;
     }
-    if (!ctx->powered || ctx->removed || ctx->failed || !radio->ready || !ctx->station_luid) {
+    /* A disabled radio exposes its unchanged interface with no association.
+     * Retain the watcher so the next station generation can be authorized. */
+    if (!ctx->powered || ctx->removed || ctx->failed ||
+        (!radio->ready && !ctx->software_radio_off) || !ctx->station_luid) {
         WdfRequestComplete(request,STATUS_DEVICE_NOT_READY);return;
     }
     const mt_station_status state=MtStationStatus(ctx);

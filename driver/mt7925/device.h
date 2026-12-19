@@ -62,6 +62,7 @@ typedef struct MT_DEVICE {
 #ifdef MT7925_WIFICX
     WDFFILEOBJECT awdl_owner,station_observer;
     uint64_t station_luid,station_lease_until;
+    BOOLEAN software_radio_off;
     uint8_t awdl_drain_record[MT_DATA_RX_CAPACITY+22u];
 #endif
     volatile LONG removed;

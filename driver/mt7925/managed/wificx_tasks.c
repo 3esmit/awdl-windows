@@ -7,6 +7,7 @@
 #include "scan.h"
 #include "wdi_connect.h"
 #include "wdi_keys.h"
+#include "wdi_radio.h"
 #include "wificx_tasks.h"
 #include "wificx_packets.h"
 
@@ -28,12 +29,13 @@ C_ASSERT(MT_SCAN_5GHZ == (unsigned)WDI_BAND_ID_5000);
 typedef struct MT_CX_TASKS {
     WDFSPINLOCK lock;
     WDFWORKITEM work;
-    WDFMEMORY bss_buffer, completion;
+    WDFMEMORY bss_buffer, completion, radio_status;
     WIFIREQUEST pending;
     WDI_MESSAGE_HEADER task;
     WDI_PORT_ID port;
     UINT16 operation;
     BOOLEAN radio_ready, port_ready, busy, cancelled, finishing;
+    BOOLEAN requested_radio_on;
     mt_scan_filter filter;
     mt_scan_results results;
     MT_WDI_CONNECT connect;
@@ -65,7 +67,10 @@ NTSTATUS MtCxTaskInitialize(WDFDEVICE device)
     status = WdfMemoryCreate(&attrs, NonPagedPoolNx, 'b7tM',
         sizeof(WDI_MESSAGE_HEADER)+MT_SCAN_MAX_TLVS, &scan->bss_buffer, NULL);
     if (!NT_SUCCESS(status)) return status;
-    return WdfMemoryCreate(&attrs, NonPagedPoolNx, 'c7tM', sizeof(WDI_MESSAGE_HEADER), &scan->completion, NULL);
+    status=WdfMemoryCreate(&attrs, NonPagedPoolNx, 'c7tM', sizeof(WDI_MESSAGE_HEADER), &scan->completion, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    return WdfMemoryCreate(&attrs,NonPagedPoolNx,'r7tM',
+        sizeof(WDI_MESSAGE_HEADER)+MT_WDI_RADIO_NOTICE_BYTES,&scan->radio_status,NULL);
 }
 
 VOID MtCxEnablePort(WDFDEVICE device, WDI_PORT_ID port)
@@ -81,7 +86,7 @@ VOID MtCxEnableRadio(WDFDEVICE device)
 {
     MT_CX_TASKS *scan = MtGetTasks(device);
     WdfSpinLockAcquire(scan->lock);
-    scan->radio_ready = TRUE;
+    scan->radio_ready = TRUE; /* D0 admits radio commands even when software disabled RF. */
     WdfSpinLockRelease(scan->lock);
 }
 
@@ -148,7 +153,7 @@ VOID MtCxTaskCommand(WDFDEVICE device, WIFIREQUEST request)
     const uint8_t *tlvs;
     UINT bytes, required;
     mt_scan_filter filter={0};
-    BOOLEAN can_admit;
+    BOOLEAN can_admit,requested_radio_on=FALSE;
     NTSTATUS status = STATUS_INVALID_PARAMETER;
 
     if (!header || in_size<sizeof(*header)) {
@@ -185,8 +190,8 @@ VOID MtCxTaskCommand(WDFDEVICE device, WIFIREQUEST request)
         MtCxComplete(request,status,FALSE);
         return;
     } else if (id==WDI_TASK_SET_RADIO_STATE) {
-        if (bytes!=5 || le16(tlvs)!=WDI_TLV_RADIO_STATE_PARAMETERS || le16(tlvs+2)!=1 || tlvs[4]!=1) {
-            MtCxComplete(request,STATUS_NOT_SUPPORTED,FALSE);
+        if (!MtWdiRadioRequest(tlvs,bytes,&requested_radio_on)) {
+            MtCxComplete(request,STATUS_INVALID_PARAMETER,FALSE);
             return;
         }
     } else if (id!=WDI_TASK_CONNECT && id!=WDI_TASK_DISCONNECT && id!=WDI_TASK_DOT11_RESET &&
@@ -211,6 +216,7 @@ VOID MtCxTaskCommand(WDFDEVICE device, WIFIREQUEST request)
         scan->task=*header;
         scan->task.Reserved=0;
         if (id==WDI_TASK_SCAN) scan->filter=filter;
+        scan->requested_radio_on=requested_radio_on;
         scan->operation=id;
         scan->pending=request;
         scan->busy=TRUE;
@@ -514,30 +520,47 @@ static NTSTATUS MtCxDisconnect(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ct
     return status;
 }
 
-static NTSTATUS MtCxPortControl(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,WIFIREQUEST request,BOOLEAN *started)
+static NTSTATUS MtCxResetPort(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,WIFIREQUEST request,BOOLEAN *started)
 {
-    NTSTATUS status=STATUS_SUCCESS;
-    const BOOLEAN reset=tasks->operation==WDI_TASK_DOT11_RESET;
-    if (reset) {
-        UINT in_size,out_size;
-        const WDI_MESSAGE_HEADER *header=WifiRequestGetInOutBuffer(request,&in_size,&out_size);
-        status=STATUS_INVALID_PARAMETER;
-        if (header && in_size>=sizeof(*header)) {
-            status=MtWdiValidateReset(WifiDeviceGetOsWdiVersion(device),(const uint8_t *)(header+1),
-                                     in_size-sizeof(*header));
-        }
-    }
+    UINT in_size,out_size;
+    const WDI_MESSAGE_HEADER *header=WifiRequestGetInOutBuffer(request,&in_size,&out_size);
+    NTSTATUS status=STATUS_INVALID_PARAMETER;
+    BOOLEAN running=FALSE;
+    if (header && in_size>=sizeof(*header))
+        status=MtWdiValidateReset(WifiDeviceGetOsWdiVersion(device),(const uint8_t *)(header+1),
+                                 in_size-sizeof(*header));
     if (NT_SUCCESS(status)) {
         WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
-        if (!MtCxCanAccess(ctx)) status=STATUS_DEVICE_NOT_READY;
+        running=MtCxCanAccess(ctx);
+        if (!running && !(ctx->powered && !ctx->removed && !ctx->failed && ctx->software_radio_off))
+            status=STATUS_DEVICE_NOT_READY;
         WdfWaitLockRelease(ctx->lifecycle_lock);
     }
     if (MtCxTaskCancelled(tasks)) status=STATUS_CANCELLED;
     *started=NT_SUCCESS(status);
     MtCxComplete(request,status,FALSE);
-    /* SET_RADIO_STATE ON acknowledges an already running radio. OFF needs
-     * a restartable firmware generation and is rejected during admission. */
-    return *started && reset ? MtCxCancelJoin(device,tasks,ctx,0) : status;
+    return *started && running ? MtCxCancelJoin(device,tasks,ctx,0) : status;
+}
+
+static NTSTATUS MtCxChangeRadio(WDFDEVICE device,MT_CX_TASKS *tasks,WIFIREQUEST request,BOOLEAN *started)
+{
+    const BOOLEAN enabled=tasks->requested_radio_on;
+    BOOLEAN changed;
+    NTSTATUS status=MtCxTaskCancelled(tasks) ? STATUS_CANCELLED : STATUS_SUCCESS;
+    *started=NT_SUCCESS(status);
+    MtCxComplete(request,status,FALSE);
+    if (!*started) return status;
+    if (!enabled) MtCxPacketsStop(device);
+    status=MtSetManagedRadio(device,enabled,&changed);
+    if (NT_SUCCESS(status) && changed) {
+        WDI_MESSAGE_HEADER *header=WdfMemoryGetBuffer(tasks->radio_status,NULL);
+        *header=tasks->task;
+        header->Status=STATUS_SUCCESS;
+        header->TransactionId=WDI_TRANSACTION_ID_UNSOLICIT;
+        MtWdiRadioNotice((uint8_t *)(header+1),enabled);
+        WifiDeviceReceiveIndication(device,WDI_INDICATION_RADIO_STATUS,tasks->radio_status);
+    }
+    return status;
 }
 
 static VOID MtCxFinishTask(WDFDEVICE device,MT_CX_TASKS *tasks,UINT16 indication,
@@ -620,11 +643,14 @@ static VOID MtCxWork(WDFWORKITEM work)
         MtCxComplete(request,status,FALSE);
         return;
     }
-    if (scan->operation!=WDI_TASK_SCAN) {
-        UINT16 indication=scan->operation==WDI_TASK_DOT11_RESET ?
-            WDI_INDICATION_DOT11_RESET_COMPLETE : WDI_INDICATION_SET_RADIO_STATE_COMPLETE;
-        status=MtCxPortControl(device,scan,ctx,request,&started);
-        MtCxFinishTask(device,scan,indication,status,started);
+    if (scan->operation==WDI_TASK_DOT11_RESET) {
+        status=MtCxResetPort(device,scan,ctx,request,&started);
+        MtCxFinishTask(device,scan,WDI_INDICATION_DOT11_RESET_COMPLETE,status,started);
+        return;
+    }
+    if (scan->operation==WDI_TASK_SET_RADIO_STATE) {
+        status=MtCxChangeRadio(device,scan,request,&started);
+        MtCxFinishTask(device,scan,WDI_INDICATION_SET_RADIO_STATE_COMPLETE,status,started);
         return;
     }
     if (MtCxTaskCancelled(scan)) status = STATUS_CANCELLED;

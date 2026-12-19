@@ -1202,6 +1202,38 @@ static void managed_power_rearm(void) {
     CHECK(storage.allocated==storage.released);
 }
 
+static int radio_switch_mcu(void *ctx,uint32_t cmd,const uint8_t *payload,uint32_t size,int wait,uint32_t *status) {
+    const uint8_t expected[12]={0,0,0,0,0,0,8,0,1,0,0,0};
+    CHECK(ctx==&radio && cmd==(MT_MCU_UNI|8u) && size==sizeof(expected) && wait);
+    CHECK(!memcmp(payload,expected,8) && payload[8]==(calls==0 && !fail_at) &&
+        !memcmp(payload+9,expected+9,3) && runtime.active && radio.session.ready);
+    *status=++calls==fail_at;
+    return MT_OK;
+}
+
+static void managed_radio_switch(void) {
+    mt_radio_session *s=&radio.session;
+    reset();
+    runtime.firmware.send=radio_switch_mcu;
+    CHECK(mt_radio_station_rf(s,1)==MT_INVALID && !calls);
+    s->station_context=radio.managed_station=1;
+    CHECK(mt_radio_station_rf(s,2)==MT_INVALID && !calls);
+    CHECK(mt_radio_station_rf(s,1)==MT_OK && calls==1 && s->ready);
+    s->station_bound=s->station_authorized=s->station_keys[0].installed=1;
+    CHECK(mt_radio_station_power_off(s)==MT_OK && calls==2 && s->stopped);
+    CHECK(!s->ready && !s->station_bound && !s->station_authorized && !s->channel.monitor);
+    CHECK(!s->station_keys[0].installed && !runtime.active && !tx.active);
+    request(MT_RADIO_ATTACH,NULL,0,MT_INVALID);
+
+    reset();
+    s->station_context=radio.managed_station=1;
+    runtime.firmware.send=radio_switch_mcu;
+    fail_at=1;
+    CHECK(mt_radio_station_power_off(s)==MT_FW_PROTOCOL && calls==1);
+    CHECK(s->stopped && !s->ready && !runtime.active && !tx.active);
+    request(MT_RADIO_ATTACH,NULL,0,MT_INVALID);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -1295,6 +1327,7 @@ int main(void) {
     station_data();
     managed_awdl_abi();
     managed_power_rearm();
+    managed_radio_switch();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);
