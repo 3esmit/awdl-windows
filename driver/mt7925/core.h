@@ -2,6 +2,7 @@
 #ifndef MT7925_CORE_H
 #define MT7925_CORE_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef MT_TEST_EXPORT
 #define MT_API __declspec(dllexport)
 #else
@@ -23,6 +24,8 @@ typedef struct mt_ring {
     uint32_t count, head, tail, queued;
 } mt_ring;
 enum mt_result { MT_OK = 0, MT_INVALID = -1, MT_FULL = -2, MT_PENDING = -3 };
+
+void mt_secure_zero(void *,size_t);
 
 /* All functions require caller serialization. Buffers must be disjoint.
  * Caller supplies DMA-coherent memory, barriers and MMIO doorbells. These

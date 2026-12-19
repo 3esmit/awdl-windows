@@ -3,10 +3,12 @@
  * Bounded polling and error propagation are Windows port additions.
  */
 #include "pcie_mcu.h"
+#include "station_keys.h"
 #define COMMAND_RING 0xd43f0u
 #define DOWNLOAD_RING 0xd4400u
 #define FIRMWARE_STATE 0xe00f0u
 #define TIMEOUT_MS 3000u
+#define KEY_COMMAND_BYTES (48u+MT_STATION_KEY_REQUEST_BYTES)
 
 static int overlap(uint64_t a, uint32_t an, uint64_t b, uint32_t bn) {
     return a <= b ? b-a < an : a-b < bn;
@@ -42,13 +44,32 @@ static int fail(mt_pcie_mcu *m, int error) {
     if (error) m->fault = error;
     return error;
 }
+static void erase_key_slot(mt_pcie_mcu *m,uint32_t slot) {
+    const uint32_t bit=1u<<(slot%32u);
+    uint32_t *word=&m->key_slots[slot/32u];
+    if (*word&bit) {
+        uint64_t address;
+        mt_secure_zero(slot_buffer(&m->command,slot,&address),KEY_COMMAND_BYTES);
+        *word&=~bit;
+        --m->key_slot_count;
+    }
+}
 static int reclaim(mt_pcie_mcu *m, mt_pcie_queue *q) {
     uint32_t index, slot;
     int error = m->io.read(m->io.context, q->registers+12, &index);
     if (error) return error;
     m->io.barrier(m->io.context);
-    do { error = mt_ring_reclaim(q->ring, index, &slot); } while (!error);
+    do {
+        error=mt_ring_reclaim(q->ring,index,&slot);
+        if (!error && q==&m->command && m->key_slot_count) erase_key_slot(m,slot);
+    } while (!error);
     return error == MT_PENDING ? MT_OK : error;
+}
+int mt_pcie_reclaim_keys(mt_pcie_mcu *m) {
+    return m->key_slot_count ? reclaim(m,&m->command) : MT_OK;
+}
+void mt_pcie_clear_key_commands(mt_pcie_mcu *m) {
+    for (uint32_t i=0;m->key_slot_count && i<m->command.ring->count;++i) erase_key_slot(m,i);
 }
 static int expired(mt_pcie_mcu *m, uint64_t start, uint32_t limit) {
     return m->io.milliseconds(m->io.context) - start >= limit;
@@ -63,6 +84,8 @@ static int exchange(void *context, uint32_t cmd, const uint8_t *data, uint32_t s
     uint8_t sequence;
     uint8_t *packet;
     int error, encoded;
+    const int key=cmd==(MT_MCU_UNI|3u) && data && size==MT_STATION_KEY_REQUEST_BYTES &&
+        data[8]==MT_STATION_KEY_TAG && data[12]==1;
     if (m->fault) return m->fault;
     if (!reply || (wait && cmd == MT_FW_SCATTER)) return MT_INVALID;
     m->stage = 1; m->last_command = cmd;
@@ -83,7 +106,14 @@ static int exchange(void *context, uint32_t cmd, const uint8_t *data, uint32_t s
     encoded = mt_mcu_encode(cmd, &sequence, data, size, packet, q->stride);
     if (encoded < 0) return encoded;
     error = mt_ring_submit(q->ring, address, (uint32_t)encoded, &slot);
-    if (error) return fail(m,error);
+    if (error) {
+        if (key) mt_secure_zero(packet,KEY_COMMAND_BYTES);
+        return fail(m,error);
+    }
+    if (key) {
+        m->key_slots[slot/32u]|=1u<<(slot%32u);
+        ++m->key_slot_count;
+    }
     m->sequence = sequence;
     if (power) power->sequence=sequence;
     m->stage = 2;
@@ -118,7 +148,10 @@ static int exchange(void *context, uint32_t cmd, const uint8_t *data, uint32_t s
                 m->first_size=length;m->first_result=error;
                 for (i=0;i<sizeof(m->first_prefix);++i) m->first_prefix[i]=m->response_prefix[i];
             }
-            if (!error) return MT_OK;
+            if (!error) {
+                error=mt_pcie_reclaim_keys(m);
+                return error ? fail(m,error) : MT_OK;
+            }
         }
         if (error != MT_PENDING) return fail(m,error);
         m->io.pause(m->io.context);

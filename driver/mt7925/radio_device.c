@@ -9,6 +9,8 @@ static void put32(uint8_t *p,uint32_t n) {
 int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     if (!d || !d->runtime || !d->chip) return MT_INVALID;
     if (!available) {
+        mt_secure_zero(d->session.station_keys,sizeof(d->session.station_keys));
+        d->session.station_cipher_configured=0;
         d->session.ready=0;
         d->session.station_context=0;
         d->session.awdl_pending_address=0;

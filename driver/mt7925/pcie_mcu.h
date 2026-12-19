@@ -49,11 +49,15 @@ typedef struct mt_pcie_mcu {
     uint32_t first_size;
     int32_t first_result;
     uint8_t first_prefix[128];
+    uint32_t key_slots[4096/32],key_slot_count;
 } mt_pcie_mcu;
 /* Read-only validation shared with runtime before any descriptor is modified. */
 MT_API int mt_pcie_validate_banks(const mt_rx_bank *, uint32_t bank_count,
     uint32_t bytes_per_bank);
 MT_API int mt_pcie_bind(mt_pcie_mcu *, mt_fw_transport *);
+int mt_pcie_reclaim_keys(mt_pcie_mcu *);
+/* Only after the hardware DMA fence, never because a reply timed out. */
+void mt_pcie_clear_key_commands(mt_pcie_mcu *);
 /* Only after firmware boot; same serialized transport and timeout fault latch.
  * Sends the fixed CHIP_CONFIG/NIC_CAPA request, never arbitrary register access. */
 MT_API int mt_pcie_query_nic(mt_pcie_mcu *, mt_nic_caps *);

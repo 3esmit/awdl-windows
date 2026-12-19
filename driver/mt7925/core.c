@@ -6,6 +6,11 @@
  */
 #include "core.h"
 
+void mt_secure_zero(void *p,size_t bytes) {
+    volatile uint8_t *out=p;
+    while (bytes--) *out++=0;
+}
+
 static void put16(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
 }

@@ -6,6 +6,7 @@
 #include "managed_station.h"
 #include "scan.h"
 #include "wdi_connect.h"
+#include "wdi_keys.h"
 #include "wificx_tasks.h"
 #include "wificx_packets.h"
 
@@ -177,7 +178,8 @@ VOID MtCxTaskCommand(WDFDEVICE device, WIFIREQUEST request)
             MtCxComplete(request,STATUS_NOT_SUPPORTED,FALSE);
             return;
         }
-    } else if (id!=WDI_TASK_CONNECT && id!=WDI_TASK_DOT11_RESET) {
+    } else if (id!=WDI_TASK_CONNECT && id!=WDI_TASK_DOT11_RESET &&
+               id!=WDI_SET_ADD_CIPHER_KEYS && id!=WDI_SET_DELETE_CIPHER_KEYS) {
         MtCxComplete(request,STATUS_NOT_SUPPORTED,FALSE);
         return;
     }
@@ -230,6 +232,51 @@ static BOOLEAN MtCxTaskCancelled(MT_CX_TASKS *scan)
     cancelled = scan->cancelled;
     WdfSpinLockRelease(scan->lock);
     return cancelled;
+}
+
+static NTSTATUS MtCxChangeKeys(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx,WIFIREQUEST request)
+{
+    const ULONGLONG deadline=KeQueryInterruptTime()+500u*10000u;
+    const BOOLEAN install=tasks->operation==WDI_SET_ADD_CIPHER_KEYS;
+    UINT in_size,out_size;
+    const WDI_MESSAGE_HEADER *header=WifiRequestGetInOutBuffer(request,&in_size,&out_size);
+    mt_radio_session *radio=&ctx->radio.session;
+    MT_WDI_KEYS keys={0};
+    LARGE_INTEGER delay;
+    NTSTATUS status=STATUS_DEVICE_NOT_READY;
+    if (!header || in_size<sizeof(*header)) return STATUS_INVALID_PARAMETER;
+    delay.QuadPart=-20000;
+    WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+    if (MtCxCanAccess(ctx) && radio->station_bound) {
+        status=MtWdiCipherKeys(&keys,radio->join.bssid,WifiDeviceGetOsWdiVersion(device),install,
+            (const uint8_t *)(header+1),in_size-sizeof(*header));
+    }
+    WdfWaitLockRelease(ctx->lifecycle_lock);
+    if (NT_SUCCESS(status)) for (;;) {
+        int error;
+        if (MtCxTaskCancelled(tasks)) {status=STATUS_CANCELLED;break;}
+        WdfWaitLockAcquire(ctx->lifecycle_lock,NULL);
+        if (!MtCxCanAccess(ctx)) {
+            WdfWaitLockRelease(ctx->lifecycle_lock);
+            status=STATUS_DEVICE_NOT_READY;
+            break;
+        }
+        ctx->writes_enabled=TRUE;
+        error=mt_radio_station_change_keys(radio,keys.keys,keys.count,install);
+        if (error==MT_PENDING)
+            (void)mt_radio_station_poll(radio,ctx->radio_scratch,sizeof(ctx->radio_scratch),
+                tasks->record,sizeof(tasks->record));
+        ctx->writes_enabled=FALSE;
+        WdfWaitLockRelease(ctx->lifecycle_lock);
+        if (error!=MT_PENDING) {
+            status=error==MT_OK ? STATUS_SUCCESS : error==MT_INVALID ? STATUS_INVALID_DEVICE_STATE : STATUS_DEVICE_HARDWARE_ERROR;
+            break;
+        }
+        if (KeQueryInterruptTime()>=deadline) {status=STATUS_IO_TIMEOUT;break;}
+        (void)KeDelayExecutionThread(KernelMode,FALSE,&delay);
+    }
+    RtlSecureZeroMemory(&keys,sizeof(keys));
+    return status;
 }
 
 static NTSTATUS MtCxCancelJoin(WDFDEVICE device,MT_CX_TASKS *tasks,MT_DEVICE *ctx)
@@ -500,6 +547,14 @@ static VOID MtCxWork(WDFWORKITEM work)
     if (scan->operation==WDI_TASK_CONNECT) {
         status=MtCxConnect(device,scan,ctx,request,&started);
         MtCxFinishTask(device,scan,WDI_INDICATION_CONNECT_COMPLETE,status,started);
+        return;
+    }
+    if (scan->operation==WDI_SET_ADD_CIPHER_KEYS || scan->operation==WDI_SET_DELETE_CIPHER_KEYS) {
+        status=MtCxChangeKeys(device,scan,ctx,request);
+        /* A set property only has an M3 response. Release command admission
+         * before notifying Windows, which may submit the next key at once. */
+        MtCxFinishTask(device,scan,0,status,FALSE);
+        MtCxComplete(request,status,FALSE);
         return;
     }
     if (scan->operation!=WDI_TASK_SCAN) {

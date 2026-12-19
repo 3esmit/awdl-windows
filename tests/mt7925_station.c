@@ -641,6 +641,117 @@ static void rejected_station_association(void) {
     CHECK(!join_sent && !s->station_bound && !runtime.active && s->join.phase==MT_STATION_IDLE);
 }
 
+static unsigned key_commands,security_commands,leave_commands;
+
+static int station_key_mcu(void *ctx,uint32_t cmd,const uint8_t *payload,uint32_t size,int wait,uint32_t *status) {
+    static const uint8_t security[]={1,0,0,0,16,0,8,0,7,6,4,0};
+    static const uint8_t clear_security[]={1,0,0,0,16,0,8,0,0,1,0,0};
+    static const uint8_t zeros[48]={0};
+    CHECK(ctx==&radio && wait==1);
+    ++calls;
+    if (cmd==(MT_MCU_UNI|2u) && size==sizeof security) {
+        CHECK(!memcmp(payload,security_commands ? clear_security : security,size));
+        ++security_commands;
+    } else if (cmd==(MT_MCU_UNI|3u) && size==MT_STATION_KEY_REQUEST_BYTES) {
+        const unsigned pairwise=payload[1]==MT_STATION_PEER_WCID;
+        const uint8_t wcid=pairwise ? MT_STATION_PEER_WCID : MT_STATION_GROUP_WCID;
+        CHECK(payload[0]==1 && payload[1]==wcid && payload[2]==1 && payload[4]==1 &&
+              payload[5]==(pairwise ? 1 : 0x0e));
+        CHECK(payload[8]==0x27 && payload[10]==68 && payload[12]<=1 && payload[13]==pairwise && payload[14]==pairwise);
+        CHECK(!memcmp(payload+16,ap,6) && payload[22]==1 && payload[26]==wcid && payload[27]==1);
+        if (payload[12]) {
+            CHECK(payload[23]==4 && payload[24]==(pairwise ? 0 : 2) && payload[25]==16);
+            CHECK(payload[28]==(pairwise ? 1 : 2) && !memcmp(payload+29,zeros,47));
+        } else CHECK(!payload[23] && !payload[24] && !payload[25] && !memcmp(payload+28,zeros,48));
+        ++key_commands;
+    } else {
+        CHECK((cmd==(MT_MCU_UNI|3u) && size==20) || (cmd==(MT_MCU_UNI|2u) && size==36));
+        ++leave_commands;
+    }
+    *status=calls==fail_at;
+    return MT_OK;
+}
+
+static void key_associated_fixture(void) {
+    join_reset();
+    key_commands=security_commands=leave_commands=0;
+    radio.session.join.phase=MT_STATION_ASSOCIATED;
+    radio.session.station_bound=1;
+    memcpy(radio.session.join.bssid,ap,sizeof(ap));
+    runtime.firmware.send=station_key_mcu;
+}
+
+static void station_keys(void) {
+    mt_radio_session *s=&radio.session;
+    mt_station_key_change keys[2]={{0,{1},MT_STATION_PAIRWISE,0},{0x010203040506ULL,{2},MT_STATION_GROUP,2}};
+    mt_station_key_change wrong=keys[1];
+    mt_station_key *group=&s->station_keys[MT_STATION_GROUP];
+    const uint8_t empty[sizeof(s->station_keys)]={0};
+    key_associated_fixture();
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK && key_commands==2 && security_commands==1);
+    CHECK(s->station_keys[MT_STATION_PAIRWISE].installed && group->installed);
+    CHECK(group->id==2 && group->receive_pn[0]==keys[1].receive_pn);
+    CHECK(!mt_station_key_accept_pn(group,2,0,keys[1].receive_pn));
+    CHECK(!mt_station_key_accept_pn(group,3,0,keys[1].receive_pn+1));
+    CHECK(mt_station_key_accept_pn(group,2,0,keys[1].receive_pn+1));
+    CHECK(!mt_station_key_accept_pn(group,2,0,keys[1].receive_pn+1));
+    CHECK(mt_station_key_accept_pn(group,2,1,keys[1].receive_pn+1));
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK && key_commands==2);
+    CHECK(group->receive_pn[0]==keys[1].receive_pn+1);
+    keys[1].receive_pn+=5;
+    CHECK(mt_radio_station_change_keys(s,&keys[1],1,1)==MT_OK && key_commands==2);
+    CHECK(group->receive_pn[0]==keys[1].receive_pn && group->receive_pn[15]==keys[1].receive_pn);
+    wrong.id=3;
+    CHECK(mt_radio_station_change_keys(s,&wrong,1,1)==MT_INVALID && key_commands==2);
+    CHECK(mt_radio_station_change_keys(s,&wrong,1,0)==MT_OK && key_commands==2 && group->installed);
+    CHECK(mt_radio_station_change_keys(s,&keys[1],1,0)==MT_OK && key_commands==3 && !group->installed);
+    CHECK(mt_radio_station_change_keys(s,&keys[1],1,0)==MT_OK && key_commands==3);
+    CHECK(mt_radio_station_cancel(s)==MT_OK && key_commands==4 && security_commands==2 && leave_commands==2);
+    CHECK(!memcmp(s->station_keys,empty,sizeof(empty)) && !s->station_cipher_configured && s->ready && s->channel.monitor);
+
+    key_associated_fixture();
+    fail_at=3;
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_FW_PROTOCOL && !s->station_bound && !s->ready);
+    CHECK(!memcmp(s->station_keys,empty,sizeof(empty)) && !s->station_cipher_configured && !runtime.active);
+
+    key_associated_fixture();
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK);
+    CHECK(mt_radio_device_close(&radio,0)==MT_OK && !s->ready && !s->station_bound);
+    CHECK(!memcmp(s->station_keys,empty,sizeof(empty)) && !s->station_cipher_configured);
+}
+
+static int key_dma_read(void *ctx,uint32_t offset,uint32_t *value) {
+    CHECK(offset==0xd43fcu);
+    *value=*(const uint32_t *)ctx;
+    return MT_OK;
+}
+
+static void key_dma_barrier(void *ctx) {CHECK(ctx);}
+
+static void key_dma_reclaim(void) {
+    uint32_t consumed=0,slot;
+    mt_desc descriptors[4];
+    uint8_t storage[4][128];
+    uint8_t empty[48+MT_STATION_KEY_REQUEST_BYTES]={0};
+    mt_ring command;
+    mt_pcie_mcu transport={0};
+    transport.io.context=&consumed;
+    transport.io.read=key_dma_read;
+    transport.io.barrier=key_dma_barrier;
+    transport.command=(mt_pcie_queue){&command,&storage[0][0],0x1000,128,0xd43f0,0,0,0};
+    CHECK(mt_ring_init(&command,descriptors,4)==MT_OK);
+    CHECK(mt_ring_submit(&command,0x1000,sizeof(empty),&slot)==MT_OK && slot==0);
+    CHECK(mt_ring_submit(&command,0x1080,sizeof(empty),&slot)==MT_OK && slot==1);
+    memset(storage,0x5b,sizeof(storage));
+    transport.key_slots[0]=2;
+    transport.key_slot_count=1;
+    CHECK(mt_pcie_reclaim_keys(&transport)==MT_OK && transport.key_slot_count==1);
+    CHECK(storage[1][40]==0x5b);
+    consumed=2;
+    CHECK(mt_pcie_reclaim_keys(&transport)==MT_OK && transport.key_slot_count==0);
+    CHECK(storage[0][40]==0x5b && !memcmp(storage[1],empty,sizeof(empty)) && storage[1][124]==0x5b);
+}
+
 static void beacon_signal(void) {
     /* Group order 4,1,2,3,5. Include header padding so the end of the
      * descriptor cannot be used to guess where the signal bytes live. */
@@ -727,6 +838,8 @@ int main(void) {
     fixed_scan();
     station_association();
     rejected_station_association();
+    station_keys();
+    key_dma_reclaim();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);
         failed_command(i, MT_FW_TIMEOUT);

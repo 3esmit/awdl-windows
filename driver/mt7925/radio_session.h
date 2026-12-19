@@ -6,6 +6,7 @@
 #include "clc_power.h"
 #include "platform_acpi.h"
 #include "station_join.h"
+#include "station_keys.h"
 
 typedef struct mt_radio_config {
     uint8_t alpha2[2], reserved[2];
@@ -47,6 +48,8 @@ typedef struct mt_radio_session {
     void *survey_context;
     uint32_t survey_skip;
     mt_station_join join;
+    mt_station_key station_keys[MT_STATION_KEY_ROLES];
+    uint32_t station_cipher_configured;
     mt_radio_eapol_receiver eapol_receiver;
     void *eapol_context;
     uint32_t station_bound, station_sequence, station_tx_pending, station_token, station_rx_skip;
@@ -113,6 +116,9 @@ MT_API int mt_radio_station_begin(mt_radio_session *,const uint8_t bssid[6],cons
 MT_API int mt_radio_station_step(mt_radio_session *);
 MT_API int mt_radio_station_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
 MT_API int mt_radio_station_cancel(mt_radio_session *);
+/* A validated, whole Windows request for the associated BSS. Firmware
+ * acknowledgement installs the keys but leaves the data port closed. */
+MT_API int mt_radio_station_change_keys(mt_radio_session *,const mt_station_key_change *,uint32_t count,int install);
 /* Driver-internal controlled-port traffic only. Outgoing bytes are accepted
  * only for the current bound peer. The receiver gets an ephemeral Ethernet
  * frame for the OS supplicant, under the existing radio serialization. */

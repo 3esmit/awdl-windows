@@ -10,6 +10,7 @@
 #define MT_TXS_BYTES 48u
 #define MT_STATION_OMAC 1u
 #define MT_STATION_PEER_WCID 1u
+#define MT_STATION_GROUP_WCID 18u
 typedef struct mt_tx_status_sample {
     uint32_t pid, fc, sequence, wcid, rate_table;
     uint8_t receiver[6], reserved[2];

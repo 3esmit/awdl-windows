@@ -118,6 +118,8 @@ int mt_runtime_service(mt_mcu_runtime *r,uint32_t budget,uint32_t *consumed) {
     if (!r || !r->active || !consumed || !budget || budget>64) return MT_INVALID;
     if (r->mcu.fault) return r->mcu.fault;
     if (r->rx.fault) return r->rx.fault;
+    error=mt_pcie_reclaim_keys(&r->mcu);
+    if (error) return error;
     if (r->data_tx && r->data_tx->active) {
         error=mt_runtime_tx_poll(r);
         if (error && error!=MT_PENDING) return error;

@@ -11,6 +11,7 @@
 
 typedef struct MT_CX_FRAME {
     UINT32 length;
+    BOOLEAN clear_after_key;
     UINT8 data[MT_STATION_EAPOL_ETH_BYTES];
 } MT_CX_FRAME;
 
@@ -219,10 +220,12 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
         return;
     }
     tx.length=0;
+    tx.clear_after_key=FALSE;
     generation=packets->tx_generation;
     if (packets->tx.count) {
         const MT_CX_FRAME *frame=&packets->tx.frames[packets->tx.first];
         tx.length=frame->length;
+        tx.clear_after_key=frame->clear_after_key;
         RtlCopyMemory(tx.data,frame->data,tx.length);
     }
     WdfSpinLockRelease(packets->lock);
@@ -239,7 +242,10 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
             if (radio->runtime->data_rx.tail==tail || !radio->ready) break;
         }
     }
-    if (tx.length) result=mt_radio_station_send_eapol(radio,tx.data,tx.length);
+    if (tx.length) {
+        if (radio->station_keys[MT_STATION_PAIRWISE].installed && !tx.clear_after_key) result=MT_INVALID;
+        else result=mt_radio_station_send_eapol(radio,tx.data,tx.length);
+    }
     ctx->writes_enabled=FALSE;
     WdfWaitLockRelease(ctx->lifecycle_lock);
 
@@ -284,6 +290,7 @@ static VOID MtCxTxAdvance(NETPACKETQUEUE queue)
                     if (device->ready_for_tx) {
                         MT_CX_FRAME *frame=MtCxNextFrame(&device->tx);
                         frame->length=MtCxCopyTx(&context->address,fragments,packet,frame->data);
+                        frame->clear_after_key=action==DOT11_EXEMPT_ALWAYS;
                         if (frame->length) ++device->tx.count;
                     }
                     WdfSpinLockRelease(device->lock);

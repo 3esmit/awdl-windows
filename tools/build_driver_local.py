@@ -119,7 +119,7 @@ def build(vc, sdk, version, out, station=None, station_package=False):
         if station:
             firmware, license_bytes, firmware_bundle = station_firmware(work, *station)
             inputs.extend(SOURCE / "managed" / name for name in (
-                "wificx_station.c", "wificx_tasks.c", "wificx_packets.c", "scan.c", "wdi_connect.c",
+                "wificx_station.c", "wificx_tasks.c", "wificx_packets.c", "scan.c", "wdi_connect.c", "wdi_keys.c",
                 "wdi_tlv_memory.cpp"))
             inputs.append(firmware)
             (result / "LICENCE.mediatek").write_bytes(license_bytes)
@@ -144,6 +144,8 @@ def build(vc, sdk, version, out, station=None, station_package=False):
             run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", *wdk_flags, test)
             run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", *wdk_flags, "/Fowdi_connect_test.obj",
                 SOURCE / "managed/wdi_connect.c")
+            run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", *wdk_flags, "/Fowdi_keys_test.obj",
+                SOURCE / "managed/wdi_keys.c")
             run(compiler, "/nologo", "/c", "/W4", "/WX", "/MT", "/DMT_WDI_CODEC_TEST", "/external:W0",
                 *("/external:I" + str(p) for p in (*includes[:1], sdk / "Include" / version / "um",
                                                    sdk / "Include" / version / "shared",
@@ -153,7 +155,8 @@ def build(vc, sdk, version, out, station=None, station_package=False):
                          sdk / "Lib" / version / "km/x64/wlan/2.0"]
             run(linker, "/nologo", "/subsystem:console", "/out:wdi_connect_test.exe",
                 *("/libpath:" + str(p) for p in test_libs), "mt7925_wdi_connect.obj",
-                "wdi_connect_test.obj", "wdi_tlv_memory_test.obj", "WificxTLVGenParse.lib", "ntdll.lib")
+                "wdi_connect_test.obj", "wdi_keys_test.obj", "wdi_tlv_memory_test.obj",
+                "WificxTLVGenParse.lib", "ntdll.lib")
             run(work / "wdi_connect_test.exe")
         shutil.copyfile(SOURCE / "LICENSE", result / "LICENSE")
         modes = []

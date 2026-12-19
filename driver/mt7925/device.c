@@ -89,9 +89,10 @@ static VOID MtFreeResources(MT_DEVICE *ctx) {
      * that PnP boundary. ReleaseHardware errors cannot veto object deletion.
      * No MMIO here: the device may already have been surprise-removed. */
     mt_runtime_disarm(&ctx->runtime);
+    mt_pcie_clear_key_commands(&ctx->runtime.mcu);
     RtlZeroMemory(&ctx->runtime, sizeof(ctx->runtime));
     RtlZeroMemory(&ctx->chip, sizeof(ctx->chip));
-    RtlZeroMemory(&ctx->radio, sizeof(ctx->radio));
+    RtlSecureZeroMemory(&ctx->radio, sizeof(ctx->radio));
     RtlZeroMemory(&ctx->data_tx, sizeof(ctx->data_tx));
     ctx->powered = FALSE; ctx->writes_enabled = FALSE;
     allocator.context=ctx;allocator.create=MtCreateDataBuffer;allocator.release=MtReleaseDataBuffer;

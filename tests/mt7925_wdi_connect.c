@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../driver/mt7925/managed/wdi_connect.h"
+#include "../driver/mt7925/managed/wdi_keys.h"
 #include "../driver/mt7925/managed/wificx_packet_ring.h"
 
 static const TLV_CONTEXT codec={0,WDI_VERSION_2_0_10};
@@ -147,6 +148,81 @@ static void reset_requests(void)
     FreeGenerated(bytes);
 }
 
+static void expect_key_add(WDI_SET_ADD_CIPHER_KEYS_PARAMETERS *request,const UINT8 bssid[6],
+    NTSTATUS expected,UINT32 count)
+{
+    MT_WDI_KEYS parsed={0},empty={0};
+    UINT8 *buffer=NULL;
+    ULONG length=0;
+    assert(GenerateWdiSetAddCipherKeysToIhv(request,0,&codec,&length,&buffer)==NDIS_STATUS_SUCCESS);
+    assert(MtWdiCipherKeys(&parsed,bssid,codec.PeerVersion,TRUE,buffer,length)==expected);
+    assert(parsed.count==count);
+    if (count==2) {
+        assert(parsed.keys[0].kind==MT_STATION_PAIRWISE && parsed.keys[0].receive_pn==0);
+        assert(parsed.keys[1].kind==MT_STATION_GROUP && parsed.keys[1].id==2);
+        assert(parsed.keys[1].receive_pn==0x010203040506ULL);
+        assert(parsed.keys[0].key[0]==1 && parsed.keys[1].key[0]==2);
+        assert(MtWdiCipherKeys(&parsed,bssid,codec.PeerVersion,TRUE,buffer,length-1)==STATUS_INVALID_PARAMETER);
+    }
+    assert(RtlCompareMemory(&parsed,&empty,sizeof(parsed))==sizeof(parsed));
+    FreeGenerated(buffer);
+}
+
+static void cipher_keys(void)
+{
+    UINT8 materials[2][MT_STATION_CCMP_BYTES]={{1},{2}};
+    const UINT8 bssid[]={2,0,0,0,0,9};
+    const UINT8 counter[]={6,5,4,3,2,1};
+    WDI_SET_ADD_CIPHER_KEYS_CONTAINER entries[2]={0};
+    WDI_SET_ADD_CIPHER_KEYS_PARAMETERS add={0};
+    WDI_SET_DELETE_CIPHER_KEYS_CONTAINER entry={0};
+    WDI_SET_DELETE_CIPHER_KEYS_PARAMETERS remove={0};
+    MT_WDI_KEYS parsed={0};
+    UINT8 *buffer=NULL;
+    ULONG length=0;
+    for (UINT32 i=0;i<RTL_NUMBER_OF(entries);++i) {
+        entries[i].Optional.CCMPKey_IsPresent=TRUE;
+        entries[i].Optional.ReceiveSequenceCount_IsPresent=TRUE;
+        entries[i].CCMPKey.ElementCount=MT_STATION_CCMP_BYTES;
+        entries[i].CCMPKey.pElements=materials[i];
+        entries[i].CipherKeyTypeInfo.CipherAlgorithm=WDI_CIPHER_ALGO_CCMP;
+    }
+    entries[0].Optional.PeerMacAddress_IsPresent=TRUE;
+    RtlCopyMemory(entries[0].PeerMacAddress.Address,bssid,6);
+    entries[0].CipherKeyTypeInfo.Direction=WDI_CIPHER_KEY_DIRECTION_BOTH;
+    entries[0].CipherKeyTypeInfo.KeyType=WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY;
+    entries[1].Optional.CipherKeyID_IsPresent=TRUE;
+    entries[1].CipherKeyID.CipherKeyID=2;
+    entries[1].CipherKeyTypeInfo.Direction=WDI_CIPHER_KEY_DIRECTION_INBOUND;
+    entries[1].CipherKeyTypeInfo.KeyType=WDI_CIPHER_KEY_TYPE_GROUP_KEY;
+    RtlCopyMemory(entries[1].ReceiveSequenceCount.ReceiveSequenceCount,counter,sizeof(counter));
+    add.SetCipherKey.ElementCount=RTL_NUMBER_OF(entries);
+    add.SetCipherKey.pElements=entries;
+    expect_key_add(&add,bssid,STATUS_SUCCESS,2);
+    entries[0].PeerMacAddress.Address[5]^=1;
+    expect_key_add(&add,bssid,STATUS_NOT_SUPPORTED,0);
+    entries[0].PeerMacAddress.Address[5]^=1;
+    entries[1].Optional.ReceiveSequenceCount_IsPresent=FALSE;
+    expect_key_add(&add,bssid,STATUS_NOT_SUPPORTED,0);
+    entries[1].Optional.ReceiveSequenceCount_IsPresent=TRUE;
+    entries[1].CipherKeyTypeInfo.Direction=WDI_CIPHER_KEY_DIRECTION_OUTBOUND;
+    expect_key_add(&add,bssid,STATUS_NOT_SUPPORTED,0);
+    entries[1].CipherKeyTypeInfo.Direction=WDI_CIPHER_KEY_DIRECTION_INBOUND;
+    entries[1].CCMPKey.ElementCount=15;
+    expect_key_add(&add,bssid,STATUS_NOT_SUPPORTED,0);
+    entry.Optional.CipherKeyID_IsPresent=TRUE;
+    entry.CipherKeyID=entries[1].CipherKeyID;
+    entry.CipherKeyTypeInfo=entries[1].CipherKeyTypeInfo;
+    remove.CipherKeyInfo.ElementCount=1;
+    remove.CipherKeyInfo.pElements=&entry;
+    assert(GenerateWdiSetDeleteCipherKeysToIhv(&remove,0,&codec,&length,&buffer)==NDIS_STATUS_SUCCESS);
+    assert(MtWdiCipherKeys(&parsed,bssid,codec.PeerVersion,FALSE,buffer,length)==STATUS_SUCCESS);
+    assert(parsed.count==1 && parsed.keys[0].kind==MT_STATION_GROUP && parsed.keys[0].id==2);
+    FreeGenerated(buffer);
+    entries[1]=entries[0];
+    expect_key_add(&add,bssid,STATUS_NOT_SUPPORTED,0);
+}
+
 static void packet_rings(void)
 {
     DECLSPEC_CACHEALIGN UINT8 fragment_space[sizeof(NET_RING)+4*sizeof(NET_FRAGMENT)]={0};
@@ -212,7 +288,8 @@ int main(void)
     association_notice(WDI_ASSOC_STATUS_SUCCESS);
     association_notice(WDI_ASSOC_STATUS_AUTH_FAILED_BY_PEER);
     reset_requests();
+    cipher_keys();
     packet_rings();
-    puts("WiFiCx Connect, association result, reset TLV and EAPOL packet ring tests passed.");
+    puts("WiFiCx Connect, association, reset, cipher-key and EAPOL packet ring tests passed.");
     return 0;
 }

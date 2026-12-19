@@ -220,7 +220,10 @@ int mt_chip_stop(mt_chip *c) {
     }
     if (!error) error = clear_rings(c);
     if (!error) error = equal(c, DMA_CFG, DMA_ENABLE | DMA_BUSY, 0);
-    if (!error) c->quiescent = 1;
+    if (!error) {
+        c->quiescent = 1;
+        mt_pcie_clear_key_commands(&c->runtime->mcu);
+    }
     c->stop_error = error;
     return error;
 }

@@ -46,6 +46,8 @@ int mt_radio_stop(mt_radio_session *s) {
     s->survey_observer=0;s->survey_context=0;s->survey_skip=0;s->channel.surveying=0;
     s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_tx_pending=0;s->station_rx_skip=0;
     s->eapol_receiver=0;s->eapol_context=0;
+    mt_secure_zero(s->station_keys,sizeof(s->station_keys));
+    s->station_cipher_configured=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
      * another firmware ACK to revoke DMA access. */
     s->stopped=1;
@@ -206,7 +208,7 @@ static int station_bss(mt_radio_session *s,const mt_station_join *join,int assoc
     bss[8]=1;bss[9]=1;bss[10]=1;bss[11]=255;
     bss[12]=1;bss[14]=1; /* CONNECTION_INFRA_STA = 0x00010001 */
     bss[16]=1;bss[17]=1; /* initial BSS state, WMM 1 */
-    bss[24]=MT_MONITOR_WCID-1;bss[30]=MT_MONITOR_WCID-1;
+    bss[24]=MT_STATION_GROUP_WCID;bss[30]=MT_STATION_GROUP_WCID;
     if (join) {
         bss[16]=(uint8_t)!associated;
         for (uint32_t i=0;i<6;++i) bss[18+i]=join->bssid[i];
@@ -268,6 +270,63 @@ static int station_tx_busy(mt_radio_session *s) {
     s->station_tx_pending=0;
     return 0;
 }
+
+static int station_security(mt_radio_session *s,int enable) {
+    /* UNI_BSS_INFO_SEC, using the MT7925's WPA2-PSK/CCMP configuration.
+     * It sets the cipher policy for BSS 1 only. */
+    uint8_t request[12]={MT_STATION_OMAC,0,0,0,16,0,8,0,0,1,0,0};
+    if (enable) {request[8]=7;request[9]=6;request[10]=4;}
+    return interface_command(s->runtime,2,request,sizeof(request));
+}
+
+static int station_key_command(mt_radio_session *s,uint8_t kind,uint8_t id,const uint8_t *key) {
+    uint8_t request[MT_STATION_KEY_REQUEST_BYTES];
+    int error;
+    mt_station_key_request(request,s->join.bssid,kind,id,key);
+    error=interface_command(s->runtime,3,request,sizeof(request));
+    mt_secure_zero(request,sizeof(request));
+    return error;
+}
+
+int mt_radio_station_change_keys(mt_radio_session *s,const mt_station_key_change *keys,uint32_t count,int install) {
+    uint32_t seen=0;
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_bound || s->join.phase!=MT_STATION_ASSOCIATED || !keys ||
+        !count || count>MT_STATION_KEY_ROLES || (install!=0 && install!=1)) return MT_INVALID;
+    for (uint32_t i=0;i<count;++i) {
+        const mt_station_key_change *key=&keys[i];
+        if (!mt_station_key_valid(key) || (seen&(1u<<key->kind))) return MT_INVALID;
+        const mt_station_key *slot=&s->station_keys[key->kind];
+        if (install && mt_station_key_matches(slot,key) && slot->id!=key->id) return MT_INVALID;
+        seen|=1u<<key->kind;
+    }
+    if (station_tx_busy(s)) return MT_PENDING;
+    if (install && !s->station_cipher_configured) {
+        if ((error=station_security(s,1))!=MT_OK) return fail(s,error);
+        s->station_cipher_configured=1;
+    }
+    for (uint32_t i=0;i<count;++i) {
+        const mt_station_key_change *key=&keys[i];
+        mt_station_key *slot=&s->station_keys[key->kind];
+        if (install) {
+            if (mt_station_key_matches(slot,key)) {
+                /* The same key is already in firmware. Raising the software
+                 * floor must never reset its transmit or receive counters. */
+                mt_station_key_advance_floor(slot,key->receive_pn);
+                continue;
+            }
+            error=station_key_command(s,key->kind,key->id,key->key);
+            if (error) return fail(s,error);
+            mt_station_key_installed(slot,key);
+        } else if (slot->installed && slot->id==key->id) {
+            error=station_key_command(s,key->kind,key->id,0);
+            if (error) return fail(s,error);
+            mt_secure_zero(slot,sizeof(*slot));
+        }
+    }
+    return MT_OK;
+}
 int mt_radio_station_step(mt_radio_session *s) {
     uint8_t frame[MT_STATION_REQUEST_BYTES];
     uint32_t bytes,token,already_queued;
@@ -300,6 +359,19 @@ int mt_radio_station_cancel(mt_radio_session *s) {
     if (error) return error;
     if (s->join.phase==MT_STATION_IDLE) return MT_OK;
     if (station_tx_busy(s)) return MT_PENDING;
+    for (uint8_t kind=0;kind<MT_STATION_KEY_ROLES;++kind) {
+        mt_station_key *slot=&s->station_keys[kind];
+        if (slot->installed) {
+            error=station_key_command(s,kind,slot->id,0);
+            mt_secure_zero(slot,sizeof(*slot));
+            if (error) return fail(s,error);
+        }
+    }
+    if (s->station_cipher_configured) {
+        error=station_security(s,0);
+        if (error) return fail(s,error);
+        s->station_cipher_configured=0;
+    }
     error=station_peer_remove(s);
     if (!error) error=station_bss(s,0,0);
     if (error) return fail(s,error);
