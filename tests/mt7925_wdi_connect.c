@@ -232,7 +232,7 @@ static void packet_rings(void)
     NET_FRAGMENT_VIRTUAL_ADDRESS views[4]={0};
     NET_EXTENSION extension={0};
     UINT8 ethernet[21]={0};
-    UINT8 first[16]={0},second[16]={0},received[24]={0},copy[MT_STATION_EAPOL_ETH_BYTES]={0};
+    UINT8 first[16]={0},second[16]={0},received[24]={0},copy[MT_STATION_ETH_BYTES]={0};
     NET_FRAGMENT *fragment;
     NET_PACKET *rx;
     ethernet[12]=0x88;ethernet[13]=0x8e;ethernet[14]=2;ethernet[15]=3;ethernet[17]=3;
@@ -251,7 +251,7 @@ static void packet_rings(void)
     fragment=NetRingGetFragmentAtIndex(fragments,0);
     fragment->Capacity=sizeof(second);fragment->ValidLength=9;fragment->Offset=1;
     assert(MtCxPostedTx(fragments,&tx));
-    assert(MtCxCopyTx(&extension,fragments,&tx,copy)==sizeof(ethernet));
+    assert(MtCxCopyTx(&extension,fragments,&tx,copy,FALSE)==sizeof(ethernet));
     assert(RtlCompareMemory(copy,ethernet,sizeof(ethernet))==sizeof(ethernet));
     tx.Ignore=1;
     assert(!MtCxPostedTx(fragments,&tx));
@@ -260,10 +260,14 @@ static void packet_rings(void)
     assert(!MtCxPostedTx(fragments,&tx));
     tx.FragmentCount=2;
     fragment->ValidLength=16;
-    assert(!MtCxCopyTx(&extension,fragments,&tx,copy));
+    assert(!MtCxCopyTx(&extension,fragments,&tx,copy,TRUE));
     fragment->ValidLength=9;
-    second[1]=8;
-    assert(!MtCxCopyTx(&extension,fragments,&tx,copy));
+    second[1]=8;second[2]=0;
+    assert(!MtCxCopyTx(&extension,fragments,&tx,copy,FALSE));
+    assert(MtCxCopyTx(&extension,fragments,&tx,copy,TRUE)==sizeof(ethernet));
+    assert(!MtCxEapolFrame(copy,sizeof(ethernet)));
+    second[1]=0x81;second[2]=0;
+    assert(!MtCxCopyTx(&extension,fragments,&tx,copy,TRUE));
 
     packets->ElementStride=sizeof(NET_PACKET);packets->BeginIndex=3;packets->EndIndex=0;
     fragments->BeginIndex=1;fragments->EndIndex=2;
@@ -290,6 +294,6 @@ int main(void)
     reset_requests();
     cipher_keys();
     packet_rings();
-    puts("WiFiCx Connect, association, reset, cipher-key and EAPOL packet ring tests passed.");
+    puts("WiFiCx Connect, association, reset, cipher-key and packet ring tests passed.");
     return 0;
 }

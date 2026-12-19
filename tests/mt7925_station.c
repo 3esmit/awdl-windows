@@ -642,7 +642,7 @@ static void rejected_station_association(void) {
     CHECK(!join_sent && !s->station_bound && !runtime.active && s->join.phase==MT_STATION_IDLE);
 }
 
-static unsigned key_commands,security_commands,leave_commands;
+static unsigned key_commands,security_commands,leave_commands,port_commands;
 
 static int station_key_mcu(void *ctx,uint32_t cmd,const uint8_t *payload,uint32_t size,int wait,uint32_t *status) {
     static const uint8_t security[]={1,0,0,0,16,0,8,0,7,6,4,0};
@@ -665,6 +665,10 @@ static int station_key_mcu(void *ctx,uint32_t cmd,const uint8_t *payload,uint32_
             CHECK(payload[28]==(pairwise ? 1 : 2) && !memcmp(payload+29,zeros,47));
         } else CHECK(!payload[23] && !payload[24] && !payload[25] && !memcmp(payload+28,zeros,48));
         ++key_commands;
+    } else if (cmd==(MT_MCU_UNI|3u) && size==36) {
+        CHECK(payload[0]==MT_STATION_OMAC && payload[1]==MT_STATION_PEER_WCID &&
+            payload[16]==(port_commands%2==0 ? 2 : 1) && !memcmp(payload+20,ap,6));
+        ++port_commands;
     } else {
         CHECK((cmd==(MT_MCU_UNI|3u) && size==20) || (cmd==(MT_MCU_UNI|2u) && size==36));
         ++leave_commands;
@@ -675,10 +679,11 @@ static int station_key_mcu(void *ctx,uint32_t cmd,const uint8_t *payload,uint32_
 
 static void key_associated_fixture(void) {
     join_reset();
-    key_commands=security_commands=leave_commands=0;
+    key_commands=security_commands=leave_commands=port_commands=0;
     radio.session.join.phase=MT_STATION_ASSOCIATED;
     radio.session.join.rate_table=18;
     radio.session.station_bound=1;
+    radio.session.station_generation=1;
     memcpy(radio.session.join.bssid,ap,sizeof(ap));
     memcpy(radio.session.join.local,nic,sizeof(nic));
     runtime.firmware.send=station_key_mcu;
@@ -831,6 +836,130 @@ static void protected_eapol(void) {
     join_tx_release(s->station_token);
     CHECK(mt_radio_station_send_eapol(s,ethernet,sizeof(ethernet),MT_EAPOL_CLEAR)==MT_OK);
     CHECK(join_sent==3 && join_tx_pool[2*MT_TX_SLOT_BYTES+MT_TXWI_BYTES+1]==1 && !(join_tx_pool[2*MT_TX_SLOT_BYTES+12]&2));
+}
+
+static const uint8_t station_router[6]={0x04,1,2,3,4,5};
+static const uint8_t station_broadcast[6]={255,255,255,255,255,255};
+static const uint8_t station_ip[]={0x45,0,0,20,0,0,0,0,64,17,0,0,192,0,2,1,192,0,2,2};
+
+static uint8_t *station_data_frame(uint64_t pn,int group) {
+    static const uint8_t llc[]={0xaa,0xaa,3,0,0,0,0x08,0x00};
+    const uint32_t index=runtime.data_rx.tail,bytes=80+sizeof(station_ip);
+    uint8_t *dma=protected_frame(pn,0,group ? 2 : 0,0);
+    if (group) {
+        dma[4]=MT_STATION_GROUP_WCID;
+        dma[14]=2;
+        memcpy(dma+48+4,station_broadcast,6);
+    }
+    memcpy(dma+48+16,station_router,6);
+    memcpy(dma+48+24,llc,sizeof(llc));
+    memcpy(dma+80,station_ip,sizeof(station_ip));
+    dma[0]=(uint8_t)bytes;
+    join_rx_desc[index].ctrl=MT_DMA_DONE|MT_DMA_LAST0|(bytes<<16);
+    return dma;
+}
+
+typedef struct data_observation {
+    unsigned frames;
+    uint64_t generation;
+} data_observation;
+
+static void observe_station_port(void *context,uint64_t generation) {
+    data_observation *seen=context;
+    seen->generation=generation;
+}
+
+static void observe_station_data(void *context,const uint8_t *frame,uint32_t bytes) {
+    data_observation *seen=context;
+    CHECK(bytes==14+sizeof(station_ip) && !memcmp(frame+6,station_router,6));
+    CHECK(frame[12]==8 && frame[13]==0 && !memcmp(frame+14,station_ip,sizeof(station_ip)));
+    CHECK(seen->generation && !memcmp(frame,seen->frames==0 ? nic : station_broadcast,6));
+    ++seen->frames;
+}
+
+static void station_data(void) {
+    const mt_station_key_change keys[2]={{0,{1},MT_STATION_PAIRWISE,0},{10,{2},MT_STATION_GROUP,2}};
+    mt_radio_session *s=&radio.session;
+    uint8_t ethernet[14+sizeof(station_ip)]={0};
+    uint64_t generation;
+    uint32_t consumed,token;
+    data_observation seen={0};
+    key_associated_fixture();
+    memcpy(ethernet,station_broadcast,6);memcpy(ethernet+6,nic,6);ethernet[12]=8;
+    memcpy(ethernet+14,station_ip,sizeof(station_ip));
+    mt_radio_station_set_data_receiver(s,observe_station_data,observe_station_port,&seen);
+    generation=s->station_generation;
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_INVALID);
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK && !s->station_authorized);
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_INVALID && !port_commands);
+    CHECK(mt_radio_station_send_data(s,ethernet,sizeof(ethernet))==MT_INVALID && !join_sent);
+    station_data_frame(1,0);
+    consume_protected(s);
+    CHECK(!seen.frames && !seen.generation);
+
+    generation=s->station_generation;
+    station_data_frame(2,0); /* Queued before the host granted authorization. */
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_OK && s->station_authorized && port_commands==1);
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_OK && port_commands==1 && seen.generation==generation);
+    consume_protected(s);
+    CHECK(!seen.frames);
+    station_data_frame(3,0)[8]=0; /* BSS 0 is the monitor. */
+    consume_protected(s);
+    station_data_frame(3,0)[7]|=2; /* RX hardware failed integrity validation. */
+    consume_protected(s);
+    station_data_frame(3,0)[48+15]^=1; /* Not the associated AP. */
+    consume_protected(s);
+    station_data_frame(3,0)[48+4]^=2; /* Not the station. */
+    consume_protected(s);
+    CHECK(!seen.frames);
+    station_data_frame(3,0);
+    consume_protected(s);
+    station_data_frame(3,0); /* Same key and non-QoS replay counter. */
+    consume_protected(s);
+    CHECK(seen.frames==1);
+    station_data_frame(10,1); /* Windows' initial group replay floor. */
+    consume_protected(s);
+    station_data_frame(11,1)[4]=MT_STATION_PEER_WCID;
+    consume_protected(s);
+    station_data_frame(11,1)[6]&=0x9f; /* Missing group key ID. */
+    consume_protected(s);
+    CHECK(seen.frames==1);
+    s->channel.monitor=0;
+    station_data_frame(11,1);
+    CHECK(mt_radio_station_poll(s,join_scratch,sizeof(join_scratch),join_rx,sizeof(join_rx))==MT_PENDING);
+    CHECK(seen.frames==2);
+    s->channel.monitor=1;
+    CHECK(mt_radio_station_send_data(s,ethernet,sizeof(ethernet))==MT_OK);
+    const uint8_t *mpdu=join_tx_pool+MT_TXWI_BYTES;
+    CHECK(join_sent==1 && join_tx_pool[3]==10 && join_tx_pool[4]==MT_STATION_PEER_WCID && (join_tx_pool[12]&2));
+    CHECK(mpdu[1]==0x41 && !memcmp(mpdu+4,ap,6) && !memcmp(mpdu+10,nic,6) &&
+        !memcmp(mpdu+16,station_broadcast,6) && !memcmp(mpdu+32,station_ip,sizeof(station_ip)));
+    CHECK(mt_radio_transmit(s,mpdu,sizeof(ethernet)+18,18,0,&token)==MT_INVALID);
+    CHECK(mt_radio_station_cancel(s)==MT_PENDING && !s->station_authorized && !seen.generation && port_commands==1);
+    CHECK(mt_radio_station_send_data(s,ethernet,sizeof(ethernet))==MT_INVALID);
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_INVALID);
+    (void)mt_radio_service(s,16,&consumed);
+    join_tx_release(s->station_token);
+    CHECK(mt_radio_station_cancel(s)==MT_OK && !s->station_bound);
+    CHECK(s->channel.monitor && s->ready);
+
+    key_associated_fixture();
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK);
+    generation=s->station_generation;
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_OK);
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK && s->station_authorized && port_commands==1);
+    CHECK(mt_radio_station_change_keys(s,&keys[1],1,0)==MT_OK && !s->station_authorized && port_commands==2);
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_INVALID);
+    CHECK(mt_radio_station_set_authorized(s,s->station_generation,1)==MT_INVALID);
+    CHECK(mt_radio_station_change_keys(s,&keys[1],1,1)==MT_OK && !s->station_authorized);
+    CHECK(mt_radio_station_set_authorized(s,s->station_generation,1)==MT_OK && port_commands==3);
+    CHECK(mt_radio_station_set_authorized(s,s->station_generation,0)==MT_OK && !s->station_authorized && port_commands==4);
+
+    key_associated_fixture();
+    CHECK(mt_radio_station_change_keys(s,keys,2,1)==MT_OK);
+    generation=s->station_generation;
+    fail_at=calls+1;
+    CHECK(mt_radio_station_set_authorized(s,generation,1)==MT_FW_PROTOCOL && !s->station_authorized && !s->ready);
 }
 
 static int managed_monitor_mcu(void *ctx,uint32_t cmd,const uint8_t *p,uint32_t len,int wait,uint32_t *status) {
@@ -1021,6 +1150,7 @@ int main(void) {
     station_keys();
     key_dma_reclaim();
     protected_eapol();
+    station_data();
     managed_awdl_abi();
     for (unsigned i = 1; i <= 5; ++i) {
         failed_command(i, MT_FW_PROTOCOL);

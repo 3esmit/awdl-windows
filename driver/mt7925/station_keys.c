@@ -43,7 +43,7 @@ int mt_station_key_matches(const mt_station_key *slot,const mt_station_key_chang
 }
 
 void mt_station_key_advance_floor(mt_station_key *slot,uint64_t pn) {
-    for (uint32_t i=0;i<MT_STATION_TIDS;++i)
+    for (uint32_t i=0;i<MT_STATION_RX_QUEUES;++i)
         if (slot->receive_pn[i]<pn) slot->receive_pn[i]=pn;
 }
 
@@ -56,7 +56,7 @@ void mt_station_key_installed(mt_station_key *slot,const mt_station_key_change *
 }
 
 int mt_station_key_accept_pn(mt_station_key *slot,uint8_t key_id,uint32_t tid,uint64_t pn) {
-    if (!slot || !slot->installed || slot->id!=key_id || tid>=MT_STATION_TIDS ||
+    if (!slot || !slot->installed || slot->id!=key_id || tid>=MT_STATION_RX_QUEUES ||
         pn>MT_STATION_PN_MAX || pn<=slot->receive_pn[tid]) return 0;
     slot->receive_pn[tid]=pn;
     return 1;

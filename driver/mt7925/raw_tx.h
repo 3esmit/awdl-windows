@@ -64,6 +64,7 @@ MT_API int mt_raw_tx_submit_station(mt_raw_tx *,const uint8_t *,uint32_t,uint32_
 /* The caller has an installed association PTK. Request hardware protection;
  * the MPDU has no precomputed IV, MIC or FCS. */
 int mt_raw_tx_submit_station_ccmp(mt_raw_tx *,const uint8_t *,uint32_t,uint32_t,uint32_t *);
+int mt_raw_tx_submit_station_data(mt_raw_tx *,const uint8_t *,uint32_t,uint32_t,uint32_t *);
 /* Completion index must be read from this generation's data TX queue. The
  * platform read barrier precedes that read; this function also fences memory.
  * A token/payload is reusable only after BOTH DMA and TX-free notification.

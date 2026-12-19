@@ -8,6 +8,8 @@
 #define MT_STATION_CCMP_BYTES 16u
 #define MT_STATION_PN_MAX 0xffffffffffffULL
 #define MT_STATION_TIDS 16u
+#define MT_STATION_NON_QOS MT_STATION_TIDS
+#define MT_STATION_RX_QUEUES (MT_STATION_TIDS+1u)
 
 enum mt_station_key_kind { MT_STATION_PAIRWISE, MT_STATION_GROUP, MT_STATION_KEY_ROLES };
 
@@ -18,7 +20,7 @@ typedef struct mt_station_key_change {
 } mt_station_key_change;
 
 typedef struct mt_station_key {
-    uint64_t receive_pn[MT_STATION_TIDS];
+    uint64_t receive_pn[MT_STATION_RX_QUEUES];
     uint8_t key[MT_STATION_CCMP_BYTES];
     uint8_t installed,id;
 } mt_station_key;

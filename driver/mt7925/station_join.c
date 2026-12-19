@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause-Clear */
 #include "station_join.h"
+#include "station_keys.h"
 
 static const uint8_t ofdm[8]={12,18,24,36,48,72,96,108};
 static uint32_t le16(const uint8_t *p) {return (uint32_t)p[0]|(uint32_t)p[1]<<8;}
@@ -189,9 +190,10 @@ int mt_station_join_observe(mt_station_join *j,const uint8_t *record,uint32_t by
 }
 
 static const uint8_t eapol_llc[]={0xaa,0xaa,3,0,0,0,0x88,0x8e};
+static const uint8_t snap[]={0xaa,0xaa,3,0,0,0};
 
 static int eapol_key(const uint8_t *p,uint32_t bytes) {
-    return bytes>4 && bytes<=MT_STATION_EAPOL_ETH_BYTES-14u && p[0]>=1 && p[0]<=3 &&
+    return bytes>4 && bytes<=MT_STATION_ETH_BYTES-14u && p[0]>=1 && p[0]<=3 &&
         p[1]==3 && ((uint32_t)p[2]<<8|p[3])==bytes-4;
 }
 
@@ -200,40 +202,76 @@ int mt_station_eapol_payload(const uint8_t *p,uint32_t bytes) {
         eapol_key(p+sizeof(eapol_llc),bytes-sizeof(eapol_llc));
 }
 
-uint32_t mt_station_eapol_encode(const mt_station_join *j,uint16_t sequence,
-    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity) {
+static uint32_t encode_station(const mt_station_join *j,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity,uint32_t fc) {
     if (!j || j->phase!=MT_STATION_ASSOCIATED || sequence>4095 || !ethernet || !out ||
-        bytes<14 || bytes>MT_STATION_EAPOL_ETH_BYTES || capacity<bytes+18 ||
-        !equal(ethernet,j->bssid,6) || !equal(ethernet+6,j->local,6) ||
-        ethernet[12]!=0x88 || ethernet[13]!=0x8e || !eapol_key(ethernet+14,bytes-14)) return 0;
+        bytes<=14 || bytes>MT_STATION_ETH_BYTES || capacity<bytes+18 ||
+        !equal(ethernet+6,j->local,6)) return 0;
     for (uint32_t i=0;i<24;++i) out[i]=0;
-    put16(out,0x0108); /* Data, To DS. The selected BSSID is also the EAPOL recipient. */
-    copy(out+4,j->bssid,6);copy(out+10,j->local,6);copy(out+16,j->bssid,6);
+    put16(out,fc);
+    copy(out+4,j->bssid,6);copy(out+10,j->local,6);copy(out+16,ethernet,6);
     put16(out+22,sequence<<4);
-    copy(out+24,eapol_llc,sizeof(eapol_llc));
-    copy(out+32,ethernet+14,bytes-14);
+    copy(out+24,snap,sizeof(snap));
+    copy(out+30,ethernet+12,bytes-12);
     return bytes+18;
 }
 
-static uint32_t station_decode_eapol(const mt_station_join *j,const uint8_t *frame,uint32_t bytes,
-    uint8_t *ethernet,uint32_t capacity,uint32_t protect,uint32_t *tid) {
-    uint32_t fc,header,payload;
-    if (!frame || bytes<24 || (frame[22]&15u) || !equal(frame+4,j->local,6) ||
-        !equal(frame+10,j->bssid,6) || !equal(frame+16,j->bssid,6)) return 0;
+uint32_t mt_station_eapol_encode(const mt_station_join *j,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity) {
+    if (!j || !ethernet || bytes<=14 || !equal(ethernet,j->bssid,6) ||
+        ethernet[12]!=0x88 || ethernet[13]!=0x8e || !eapol_key(ethernet+14,bytes-14)) return 0;
+    return encode_station(j,sequence,ethernet,bytes,out,capacity,0x0108);
+}
+
+int mt_station_data_payload(const uint8_t *p,uint32_t bytes) {
+    return bytes>8 && bytes<=MT_STATION_ETH_BYTES-6u && equal(p,snap,sizeof(snap)) && mt_station_network_type(p+6);
+}
+
+uint32_t mt_station_data_encode(const mt_station_join *j,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *out,uint32_t capacity) {
+    if (!ethernet || bytes<=14 || (!unicast(ethernet) && !(ethernet[0]&1u)) ||
+        !mt_station_network_type(ethernet+12)) return 0;
+    return encode_station(j,sequence,ethernet,bytes,out,capacity,0x4108);
+}
+
+static uint32_t station_data_header(const uint8_t *frame,uint32_t bytes,uint32_t protect) {
+    uint32_t fc,header;
+    if (!frame || bytes<24 || (frame[22]&15u)) return 0;
     fc=le16(frame)&~(0x0800u|0x2000u); /* Retry and More Data do not change the payload. */
     if ((fc&0x4000u)!=protect) return 0;
     fc&=~0x4000u;
     if (fc!=0x0208 && fc!=0x0288) return 0;
     header=fc==0x0288 ? 26u : 24u;
-    if (bytes<=header+sizeof(eapol_llc) || (header==26 && (frame[24]&0x80u)) ||
-        !mt_station_eapol_payload(frame+header,bytes-header)) return 0;
-    payload=bytes-header-sizeof(eapol_llc);
-    if (capacity<14+payload) return 0;
-    copy(ethernet,j->local,6);copy(ethernet+6,j->bssid,6);
-    ethernet[12]=0x88;ethernet[13]=0x8e;
-    copy(ethernet+14,frame+header+sizeof(eapol_llc),payload);
-    if (tid) *tid=header==26 ? frame[24]&15u : 0;
-    return 14+payload;
+    if (bytes<=header+8 || (header==26 && (frame[24]&0x80u))) return 0;
+    return header;
+}
+
+static uint32_t decode_station(const uint8_t *frame,uint32_t bytes,uint32_t header,
+    uint8_t *ethernet,uint32_t capacity,uint32_t *tid) {
+    const uint32_t length=bytes-header+6;
+    if (length>MT_STATION_ETH_BYTES || capacity<length) return 0;
+    copy(ethernet,frame+4,6);copy(ethernet+6,frame+16,6);
+    copy(ethernet+12,frame+header+6,length-12);
+    if (tid) *tid=header==26 ? frame[24]&15u : MT_STATION_NON_QOS;
+    return length;
+}
+
+static uint32_t station_decode_eapol(const mt_station_join *j,const uint8_t *frame,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,uint32_t protect,uint32_t *tid) {
+    const uint32_t header=station_data_header(frame,bytes,protect);
+    if (!header || !equal(frame+4,j->local,6) || !equal(frame+10,j->bssid,6) ||
+        !equal(frame+16,j->bssid,6) || !mt_station_eapol_payload(frame+header,bytes-header)) return 0;
+    return decode_station(frame,bytes,header,ethernet,capacity,tid);
+}
+
+uint32_t mt_station_data_decode(const mt_station_join *j,const uint8_t *frame,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,int group,uint32_t *tid) {
+    const uint32_t header=station_data_header(frame,bytes,0x4000u);
+    if (!header || !j || j->phase!=MT_STATION_ASSOCIATED || !ethernet || !tid ||
+        (group ? !(frame[4]&1u) : !equal(frame+4,j->local,6)) ||
+        !equal(frame+10,j->bssid,6) || !unicast(frame+16) ||
+        !mt_station_data_payload(frame+header,bytes-header)) return 0;
+    return decode_station(frame,bytes,header,ethernet,capacity,tid);
 }
 
 uint32_t mt_station_eapol_decode(const mt_station_join *j,const uint8_t *record,uint32_t bytes,

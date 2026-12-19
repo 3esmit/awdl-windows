@@ -5,12 +5,13 @@
 
 #define MT_STATION_REQUEST_BYTES 96u
 #define MT_STATION_RESPONSE_BYTES 2304u
-#define MT_STATION_EAPOL_ETH_BYTES 1514u
-#define MT_STATION_EAPOL_MPDU_BYTES (MT_STATION_EAPOL_ETH_BYTES+18u)
+#define MT_STATION_ETH_BYTES 1514u
+#define MT_STATION_MPDU_BYTES (MT_STATION_ETH_BYTES+18u)
 
 enum mt_station_phase {
     MT_STATION_IDLE=0, MT_STATION_AUTH_READY, MT_STATION_AUTH_SENT,
-    MT_STATION_ASSOC_READY, MT_STATION_ASSOC_SENT, MT_STATION_ASSOCIATED, MT_STATION_REFUSED
+    MT_STATION_ASSOC_READY, MT_STATION_ASSOC_SENT, MT_STATION_ASSOCIATED, MT_STATION_REFUSED,
+    MT_STATION_CLOSING
 };
 
 typedef struct mt_station_join {
@@ -43,4 +44,15 @@ MT_API uint32_t mt_station_eapol_decode(const mt_station_join *,const uint8_t *r
 /* The radio has checked CCMP integrity and stripped the IV and MIC. */
 uint32_t mt_station_eapol_decode_protected(const mt_station_join *,const uint8_t *mpdu,uint32_t bytes,
     uint8_t *ethernet,uint32_t capacity,uint32_t *tid);
+/* Ordinary IPv4, IPv6, and ARP on the controlled port. The transmitter
+ * encrypts using the AP's pairwise key even for an Ethernet group address. */
+int mt_station_data_payload(const uint8_t *,uint32_t);
+static inline int mt_station_network_type(const uint8_t type[2]) {
+    const uint32_t value=(uint32_t)type[0]<<8|type[1];
+    return value==0x0800 || value==0x0806 || value==0x86dd;
+}
+uint32_t mt_station_data_encode(const mt_station_join *,uint16_t sequence,
+    const uint8_t *ethernet,uint32_t bytes,uint8_t *mpdu,uint32_t capacity);
+uint32_t mt_station_data_decode(const mt_station_join *,const uint8_t *mpdu,uint32_t bytes,
+    uint8_t *ethernet,uint32_t capacity,int group,uint32_t *tid);
 #endif

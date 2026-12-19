@@ -37,6 +37,7 @@ int mt_radio_device_close(mt_radio_device *d,uint32_t available) {
     if (!available) {
         mt_secure_zero(d->session.station_keys,sizeof(d->session.station_keys));
         d->session.station_cipher_configured=0;
+        mt_radio_station_clear_data(&d->session);
         d->session.ready=0;
         d->session.station_context=0;
         d->session.awdl_pending_address=0;

@@ -12,11 +12,12 @@ static void put16(uint8_t *p,uint32_t v) {p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);}
 static void put32(uint8_t *p,uint32_t v) {put16(p,v);put16(p+2,v>>16);}
 static int fail(mt_raw_tx *q,int error) {q->fault=error;q->active=0;return error;}
 static int live(const mt_raw_tx *q) {return q && q->prepared && q->active && !q->fault;}
-enum mt_tx_role { MT_TX_MONITOR, MT_TX_STATION_CLEAR, MT_TX_STATION_CCMP };
+enum mt_tx_role { MT_TX_MONITOR, MT_TX_STATION_CLEAR, MT_TX_STATION_CCMP, MT_TX_STATION_DATA };
 static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
     uint32_t token,uint32_t wcid,uint32_t rate,uint32_t no_ack,uint8_t *out,uint32_t cap,int role) {
-    uint32_t fc,type,sub,header=24,tid=0,multicast,i,seq;
-    const int station=role!=MT_TX_MONITOR,protect=role==MT_TX_STATION_CCMP;
+    uint32_t fc,type,sub,header=24,tid=0,multicast,i,seq,queue;
+    const int station=role!=MT_TX_MONITOR,data=role==MT_TX_STATION_DATA;
+    const int protect=role==MT_TX_STATION_CCMP || data;
     if (!frame || !out || size<24 || size>MT_TX_PAYLOAD_MAX || cap<MT_TXWI_BYTES ||
         !mt_dma_span32(address,size) || token>=MT_TX_TOKEN_LIMIT || wcid>=4096 ||
         rate<18 || rate>25 || no_ack>1) return MT_INVALID;
@@ -31,8 +32,10 @@ static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
             (frame_type!=0xb0u && frame_type!=0 && frame_type!=0x0108u) || (frame[4]&1u) || (frame[10]&1u) ||
             (fc==0xb0u && (size!=30 || get16(frame+24) || get16(frame+26)!=1 || get16(frame+28))) ||
             (fc==0 && (size<32 || get16(frame+24)!=0x11u)) ||
-            (frame_type==0x0108u && !mt_station_eapol_payload(frame+24,size-24))) return MT_INVALID;
-        for (i=0;i<6;++i) if (frame[4+i]!=frame[16+i]) return MT_INVALID;
+            (frame_type==0x0108u && !(data ? mt_station_data_payload(frame+24,size-24) :
+                mt_station_eapol_payload(frame+24,size-24)))) return MT_INVALID;
+        if (!data)
+            for (i=0;i<6;++i) if (frame[4+i]!=frame[16+i]) return MT_INVALID;
     } else {
         if (!((type==0 && sub==13) || (type==2 && (sub==0 || sub==8)))) return MT_INVALID;
         if (type==0 && ((fc&0x8300u) || size<25)) return MT_INVALID;
@@ -49,9 +52,10 @@ static int encode(const uint8_t *frame,uint32_t size,uint64_t address,
     if (size<header) return MT_INVALID;
     seq=get16(frame+22)>>4;multicast=frame[4]&1u;
     for (i=0;i<MT_TXWI_BYTES;++i) out[i]=0;
-    /* Station EAPOL uses ALTX0, like station management traffic. In particular
-     * it does not borrow the monitor's WMM0 data queue. */
-    put32(out,((!station && type==2u && sub==0u)?0x02000000u:0x20000000u)|(size+32u));
+    /* Station data uses best effort in WMM set 1. EAPOL and management
+     * retain ALTX0. Monitor traffic keeps its existing queue choices. */
+    queue=data ? 5u : !station && type==2u && sub==0u ? 1u : 16u;
+    put32(out,queue<<25|(size+32u));
     put32(out+4,0x80008000u|(header/2u)<<16|tid<<21|wcid|(station ? MT_STATION_OMAC<<25 : 0));
     put32(out+8,type<<4|sub);
     put32(out+12,0x90007800u|seq<<16|multicast<<4|(no_ack||multicast?1u:0u)|(protect ? 2u : 0u));
@@ -109,7 +113,7 @@ static int submit(mt_raw_tx *q,const uint8_t *frame,uint32_t size,
     error=encode(frame,size,address+MT_TXWI_BYTES,id,wcid,rate,no_ack,header,sizeof(header),role);
     if (error<0) return error;
     for (i=0;i<6;++i) nonzero|=frame[4+i];
-    if (!no_ack && !(frame[4]&1u) && nonzero && q->txs.requests<MT_TXS_LIMIT) {
+    if (role!=MT_TX_STATION_DATA && !no_ack && !(frame[4]&1u) && nonzero && q->txs.requests<MT_TXS_LIMIT) {
         pid=3u+q->txs.requests;
         put32(header+20,0x400u|pid); /* HOST, format0; MCU status remains clear */
     }
@@ -139,6 +143,9 @@ int mt_raw_tx_submit_station(mt_raw_tx *q,const uint8_t *frame,uint32_t size,uin
 }
 int mt_raw_tx_submit_station_ccmp(mt_raw_tx *q,const uint8_t *frame,uint32_t size,uint32_t rate,uint32_t *token) {
     return submit(q,frame,size,MT_STATION_PEER_WCID,rate,0,token,MT_TX_STATION_CCMP);
+}
+int mt_raw_tx_submit_station_data(mt_raw_tx *q,const uint8_t *frame,uint32_t size,uint32_t rate,uint32_t *token) {
+    return submit(q,frame,size,MT_STATION_PEER_WCID,rate,0,token,MT_TX_STATION_DATA);
 }
 static void count_txs(uint32_t *value) {if (*value!=0xffffffffu) ++*value;}
 void mt_raw_tx_txs(mt_raw_tx *q,const uint8_t *data,uint32_t size) {

@@ -38,6 +38,18 @@ int mt_radio_config_valid(const mt_radio_config *c) {
         ((c->alpha2[0]=='0' && c->alpha2[1]=='0') ||
          (c->alpha2[0]>='A' && c->alpha2[0]<='Z' && c->alpha2[1]>='A' && c->alpha2[1]<='Z'));
 }
+static void station_publish_port(mt_radio_session *s,int authorized) {
+    if ((int)s->station_authorized==authorized) return;
+    s->station_authorized=(uint32_t)authorized;
+    if (s->data_port_observer)
+        s->data_port_observer(s->data_context,authorized ? s->station_generation : 0);
+}
+
+void mt_radio_station_clear_data(mt_radio_session *s) {
+    station_publish_port(s,0);
+    s->data_receiver=0;s->data_port_observer=0;s->data_context=0;
+}
+
 int mt_radio_stop(mt_radio_session *s) {
     if (!s || !s->attempted || !s->chip || !s->runtime) return MT_INVALID;
     if (s->stopped) return s->stop_error;
@@ -46,6 +58,7 @@ int mt_radio_stop(mt_radio_session *s) {
     s->survey_observer=0;s->survey_context=0;s->survey_skip=0;s->channel.surveying=0;
     s->join.phase=MT_STATION_IDLE;s->station_bound=0;s->station_tx_pending=0;s->station_rx_skip=0;
     s->eapol_receiver=0;s->eapol_context=0;
+    mt_radio_station_clear_data(s);
     mt_secure_zero(s->station_keys,sizeof(s->station_keys));
     s->station_cipher_configured=0;
     /* Hard stop is also valid after a failed MCU command: do not depend on
@@ -70,7 +83,12 @@ static int live(mt_radio_session *s) {
         !s->channel.configured || (!s->channel.monitor && !s->station_context))) error=MT_INVALID;
     /* A platform disarm/removal means MMIO may already be inaccessible.
      * Revoke here, leave the platform lifecycle path to fence DMA. */
-    if (error && !r->active) {s->ready=0;s->station_context=0;if (!s->error) s->error=error;return error;}
+    if (error && !r->active) {
+        s->ready=0;s->station_context=0;
+        mt_radio_station_clear_data(s);
+        if (!s->error) s->error=error;
+        return error;
+    }
     return error ? fail(s,error) : MT_OK;
 }
 static int create_station(mt_radio_session *);
@@ -245,12 +263,13 @@ static int create_station(mt_radio_session *s) {
     rlm[16]=s->channel.primary<=14 ? 1 : 2;
     return interface_command(r,2,rlm,sizeof(rlm));
 }
-static int station_peer(mt_radio_session *s,int newly) {
-    /* STA_REC_BASIC and STA_REC_HDR_TRANS. Keep the firmware port in
-     * CONN_STATE_CONNECT and leave header translation off during the join. */
+static int station_peer(mt_radio_session *s,int newly,int authorized) {
+    /* STA_REC_BASIC and STA_REC_HDR_TRANS. Keep header translation off
+     * for the station, and require host authorization for PORT_SECURE. */
     uint8_t request[36]={1,MT_STATION_PEER_WCID,2,0,1,MT_STATION_OMAC,0,0,
         0,0,20,0,2,0,1,0,1,0,0,0,0,0,0,0,0,0,1,0,
         0x2b,0,8,0,0,1,1,0};
+    request[16]=authorized ? 2 : 1;
     request[18]=(uint8_t)s->join.aid;request[19]=(uint8_t)(s->join.aid>>8);
     for (uint32_t i=0;i<6;++i) request[20+i]=s->join.bssid[i];
     if (newly) request[26]|=2u;
@@ -268,8 +287,9 @@ int mt_radio_station_begin(mt_radio_session *s,const uint8_t bssid[6],const uint
     if (!s->station_context || !mt_channel_permits_station(&s->channel)) return MT_INVALID;
     error=mt_station_join_prepare(&s->join,s->nic.mac,bssid,ssid,ssid_bytes,s->channel.primary,beacon,beacon_bytes);
     if (error) return error;
+    ++s->station_generation;
     error=station_bss(s,&s->join,0);
-    if (!error) error=station_peer(s,1);
+    if (!error) error=station_peer(s,1,0);
     return error ? fail(s,error) : MT_OK;
 }
 static int station_tx_busy(mt_radio_session *s) {
@@ -296,8 +316,35 @@ static int station_key_command(mt_radio_session *s,uint8_t kind,uint8_t id,const
     return error;
 }
 
+static int revoke_station_port(mt_radio_session *s) {
+    ++s->station_generation;
+    if (!s->station_authorized) return MT_OK;
+    station_publish_port(s,0);
+    int error=station_peer(s,0,0);
+    return error ? fail(s,error) : MT_OK;
+}
+
+int mt_radio_station_set_authorized(mt_radio_session *s,uint64_t generation,int authorized) {
+    int error=live(s);
+    if (error) return error;
+    if (!generation || s->station_generation!=generation || !s->station_bound ||
+        s->join.phase!=MT_STATION_ASSOCIATED || (authorized!=0 && authorized!=1)) return MT_INVALID;
+    if (!authorized) return revoke_station_port(s);
+    if (!s->station_cipher_configured || !s->station_keys[MT_STATION_PAIRWISE].installed ||
+        !s->station_keys[MT_STATION_GROUP].installed) return MT_INVALID;
+    if (s->station_authorized) return MT_OK;
+    if (station_tx_busy(s)) return MT_PENDING;
+    error=station_peer(s,0,1);
+    if (error) return fail(s,error);
+    /* Frames already queued while the port was closed belong to the old state. */
+    s->station_rx_skip=mt_rx_pending_count(&s->runtime->data_rx);
+    station_publish_port(s,1);
+    return MT_OK;
+}
+
 int mt_radio_station_change_keys(mt_radio_session *s,const mt_station_key_change *keys,uint32_t count,int install) {
     uint32_t seen=0;
+    int changes=0;
     int error=live(s);
     if (error) return error;
     if (!s->station_bound || s->join.phase!=MT_STATION_ASSOCIATED || !keys ||
@@ -306,10 +353,13 @@ int mt_radio_station_change_keys(mt_radio_session *s,const mt_station_key_change
         const mt_station_key_change *key=&keys[i];
         if (!mt_station_key_valid(key) || (seen&(1u<<key->kind))) return MT_INVALID;
         const mt_station_key *slot=&s->station_keys[key->kind];
-        if (install && mt_station_key_matches(slot,key) && slot->id!=key->id) return MT_INVALID;
+        const int same=install && mt_station_key_matches(slot,key);
+        if (same && slot->id!=key->id) return MT_INVALID;
+        if (install ? !same : (slot->installed && slot->id==key->id)) changes=1;
         seen|=1u<<key->kind;
     }
     if (station_tx_busy(s)) return MT_PENDING;
+    if (changes && (error=revoke_station_port(s))!=MT_OK) return error;
     if (install && !s->station_cipher_configured) {
         if ((error=station_security(s,1))!=MT_OK) return fail(s,error);
         s->station_cipher_configured=1;
@@ -341,11 +391,12 @@ int mt_radio_station_step(mt_radio_session *s) {
     int error=live(s);
     if (error) return error;
     if (!s->station_context || !mt_channel_permits_station(&s->channel) ||
-        s->join.phase==MT_STATION_IDLE || s->join.phase==MT_STATION_REFUSED) return MT_INVALID;
+        s->join.phase==MT_STATION_IDLE || s->join.phase==MT_STATION_REFUSED ||
+        s->join.phase==MT_STATION_CLOSING) return MT_INVALID;
     if (station_tx_busy(s)) return MT_PENDING;
     if (s->join.phase==MT_STATION_ASSOCIATED) {
         if (s->station_bound) return MT_OK;
-        error=station_peer(s,0);
+        error=station_peer(s,0,0);
         if (!error) error=station_bss(s,&s->join,1);
         if (error) return fail(s,error);
         s->station_bound=1;
@@ -366,6 +417,11 @@ int mt_radio_station_cancel(mt_radio_session *s) {
     int error=live(s);
     if (error) return error;
     if (s->join.phase==MT_STATION_IDLE) return MT_OK;
+    if (s->station_bound && s->join.phase!=MT_STATION_CLOSING) {
+        s->join.phase=MT_STATION_CLOSING;
+        station_publish_port(s,0);
+        ++s->station_generation;
+    }
     if (station_tx_busy(s)) return MT_PENDING;
     for (uint8_t kind=0;kind<MT_STATION_KEY_ROLES;++kind) {
         mt_station_key *slot=&s->station_keys[kind];
@@ -387,27 +443,26 @@ int mt_radio_station_cancel(mt_radio_session *s) {
     return MT_OK;
 }
 
-void mt_radio_station_set_eapol_receiver(mt_radio_session *s,mt_radio_eapol_receiver receiver,void *context) {
+void mt_radio_station_set_eapol_receiver(mt_radio_session *s,mt_radio_frame_receiver receiver,void *context) {
     s->eapol_receiver=receiver;
     s->eapol_context=receiver ? context : 0;
 }
 
-int mt_radio_station_send_eapol(mt_radio_session *s,const uint8_t *packet,uint32_t size,
-    enum mt_eapol_protection policy) {
-    uint8_t frame[MT_STATION_EAPOL_MPDU_BYTES];
-    uint32_t bytes,token;
-    int protect,has_key;
-    int error=live(s);
-    if (error) return error;
-    if (!s->station_bound || !mt_channel_permits_station(&s->channel) ||
-        (unsigned)policy>MT_EAPOL_CLEAR_WHEN_UNKEYED) return MT_INVALID;
-    has_key=s->station_keys[MT_STATION_PAIRWISE].installed;
-    protect=policy==MT_EAPOL_REQUIRE_CCMP || (policy==MT_EAPOL_CLEAR_WHEN_UNKEYED && has_key);
-    if (protect && !has_key) return MT_INVALID;
-    bytes=mt_station_eapol_encode(&s->join,(uint16_t)s->station_sequence,packet,size,frame,sizeof(frame));
+void mt_radio_station_set_data_receiver(mt_radio_session *s,mt_radio_frame_receiver receiver,
+    mt_radio_port_observer observe,void *context) {
+    s->data_receiver=receiver;
+    s->data_port_observer=observe;
+    s->data_context=context;
+}
+
+static int submit_station_data(mt_radio_session *s,uint8_t *frame,uint32_t bytes,int data,int protect) {
+    uint32_t token;
+    int error;
     if (!bytes) return MT_INVALID;
     if (station_tx_busy(s)) return MT_PENDING;
-    if (protect) {
+    if (data)
+        error=mt_raw_tx_submit_station_data(s->runtime->data_tx,frame,bytes,s->join.rate_table,&token);
+    else if (protect) {
         frame[1]|=0x40;
         error=mt_raw_tx_submit_station_ccmp(s->runtime->data_tx,frame,bytes,s->join.rate_table,&token);
     } else {
@@ -417,6 +472,31 @@ int mt_radio_station_send_eapol(mt_radio_session *s,const uint8_t *packet,uint32
     s->station_tx_pending=1;s->station_token=token;
     s->station_sequence=(s->station_sequence+1u)&4095u;
     return MT_OK;
+}
+
+int mt_radio_station_send_data(mt_radio_session *s,const uint8_t *packet,uint32_t size) {
+    uint8_t frame[MT_STATION_MPDU_BYTES];
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_authorized || !s->station_bound || !mt_channel_permits_station(&s->channel) ||
+        !s->station_keys[MT_STATION_PAIRWISE].installed) return MT_INVALID;
+    const uint32_t length=mt_station_data_encode(&s->join,(uint16_t)s->station_sequence,packet,size,frame,sizeof(frame));
+    return submit_station_data(s,frame,length,1,1);
+}
+
+int mt_radio_station_send_eapol(mt_radio_session *s,const uint8_t *packet,uint32_t size,
+    enum mt_eapol_protection policy) {
+    uint8_t frame[MT_STATION_MPDU_BYTES];
+    int protect,has_key;
+    int error=live(s);
+    if (error) return error;
+    if (!s->station_bound || !mt_channel_permits_station(&s->channel) ||
+        (unsigned)policy>MT_EAPOL_CLEAR_WHEN_UNKEYED) return MT_INVALID;
+    has_key=s->station_keys[MT_STATION_PAIRWISE].installed;
+    protect=policy==MT_EAPOL_REQUIRE_CCMP || (policy==MT_EAPOL_CLEAR_WHEN_UNKEYED && has_key);
+    if (protect && !has_key) return MT_INVALID;
+    const uint32_t length=mt_station_eapol_encode(&s->join,(uint16_t)s->station_sequence,packet,size,frame,sizeof(frame));
+    return submit_station_data(s,frame,length,0,protect);
 }
 static int set_address(mt_radio_session *s,const uint8_t mac[6],int shared) {
     uint32_t i,any=0,different=0,permanent=0;
@@ -475,24 +555,38 @@ int mt_radio_survey_end(mt_radio_session *s) {
     return s->channel.fault ? fail(s,error) : error;
 }
 static int station_eapol_received(mt_radio_session *s,const uint8_t *record,uint32_t bytes) {
-    uint8_t packet[MT_STATION_EAPOL_ETH_BYTES];
+    uint8_t packet[MT_STATION_ETH_BYTES];
     uint32_t length=mt_station_eapol_decode(&s->join,record,bytes,packet,sizeof(packet));
     if (length && s->eapol_receiver) s->eapol_receiver(s->eapol_context,packet,length);
     return length!=0;
 }
 
-static void station_protected_eapol(mt_radio_session *s,const uint8_t *dma,uint32_t bytes) {
+static void station_protected_receive(mt_radio_session *s,const uint8_t *dma,uint32_t bytes) {
     mt_rx_ccmp_frame protected;
-    mt_station_key *key=&s->station_keys[MT_STATION_PAIRWISE];
-    uint8_t packet[MT_STATION_EAPOL_ETH_BYTES];
-    uint32_t length,tid;
-    if (!s->station_bound || !s->eapol_receiver || !key->installed ||
-        mt_rx_ccmp_view(dma,bytes,s->fcs,&protected) || !protected.to_local ||
-        protected.channel!=s->channel.primary || protected.bss!=MT_STATION_OMAC ||
-        protected.wcid!=MT_STATION_PEER_WCID) return;
-    length=mt_station_eapol_decode_protected(&s->join,protected.mpdu,protected.bytes,packet,sizeof(packet),&tid);
+    uint8_t packet[MT_STATION_ETH_BYTES];
+    uint32_t length=0,tid=MT_STATION_RX_QUEUES;
+    int group;
+    mt_radio_frame_receiver receiver=0;
+    void *context=0;
+    if (!s->station_bound || mt_rx_ccmp_view(dma,bytes,s->fcs,&protected) ||
+        protected.channel!=s->channel.primary || protected.bss!=MT_STATION_OMAC) return;
+    group=(protected.mpdu[4]&1u)!=0;
+    if (group ? protected.to_local || protected.wcid!=MT_STATION_GROUP_WCID :
+        !protected.to_local || protected.wcid!=MT_STATION_PEER_WCID) return;
+    mt_station_key *key=&s->station_keys[group ? MT_STATION_GROUP : MT_STATION_PAIRWISE];
+    if (!key->installed || key->id!=protected.key_id) return;
+    if (!group && s->eapol_receiver) {
+        length=mt_station_eapol_decode_protected(&s->join,protected.mpdu,protected.bytes,packet,sizeof(packet),&tid);
+        receiver=s->eapol_receiver;
+        context=s->eapol_context;
+    }
+    if (!length && s->station_authorized && s->data_receiver) {
+        length=mt_station_data_decode(&s->join,protected.mpdu,protected.bytes,packet,sizeof(packet),group,&tid);
+        receiver=s->data_receiver;
+        context=s->data_context;
+    }
     if (length && mt_station_key_accept_pn(key,protected.key_id,tid,protected.pn))
-        s->eapol_receiver(s->eapol_context,packet,length);
+        receiver(context,packet,length);
 }
 
 static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
@@ -521,7 +615,7 @@ static int receive_record(mt_radio_session *s,uint8_t *scratch,uint32_t sc,
                             (s->join.phase==MT_STATION_ASSOCIATED && station_eapol_received(s,out,*length)))) {
             *length=0;
             return MT_PENDING;
-        } else if (error==MT_PENDING && received) station_protected_eapol(s,scratch,received);
+        } else if (error==MT_PENDING && received) station_protected_receive(s,scratch,received);
     }
     return error;
 }

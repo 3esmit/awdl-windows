@@ -12,7 +12,8 @@
 typedef struct MT_CX_FRAME {
     UINT32 length;
     enum mt_eapol_protection protection;
-    UINT8 data[MT_STATION_EAPOL_ETH_BYTES];
+    UINT64 data_generation;
+    UINT8 data[MT_STATION_ETH_BYTES];
 } MT_CX_FRAME;
 
 typedef struct MT_CX_FRAME_QUEUE {
@@ -27,6 +28,7 @@ typedef struct MT_CX_PACKETS {
     NETPACKETQUEUE tx_queue,rx_queue;
     BOOLEAN armed,ready_for_tx,associated,notify_rx,tx_blocked,work_queued;
     ULONG tx_generation;
+    UINT64 data_generation;
     MT_CX_FRAME_QUEUE tx,rx;
     UINT8 record[MT_DATA_RX_CAPACITY+22u];
 } MT_CX_PACKETS;
@@ -98,19 +100,38 @@ static VOID MtCxNotifyTx(MT_CX_PACKETS *packets)
     }
 }
 
-static void MtCxEapolReceived(void *context,const uint8_t *data,uint32_t bytes)
+static VOID MtCxStageReceive(MT_CX_PACKETS *packets,const uint8_t *data,uint32_t bytes,BOOLEAN network)
 {
-    MT_CX_PACKETS *packets=context;
     WdfSpinLockAcquire(packets->lock);
-    if (packets->armed && packets->rx.count<MT_CX_PACKET_COUNT && bytes<=MT_STATION_EAPOL_ETH_BYTES) {
+    if (packets->armed && (!network || packets->data_generation) &&
+        packets->rx.count<MT_CX_PACKET_COUNT && bytes<=MT_STATION_ETH_BYTES) {
         MT_CX_FRAME *frame=MtCxNextFrame(&packets->rx);
         RtlCopyMemory(frame->data,data,bytes);
         frame->length=bytes;
+        frame->data_generation=network ? packets->data_generation : 0;
         ++packets->rx.count;
     }
     WdfSpinLockRelease(packets->lock);
     /* Called with the radio's lifecycle lock held. Let the passive worker
      * notify NetAdapterCx outside that lock. */
+}
+
+static void MtCxEapolReceived(void *context,const uint8_t *data,uint32_t bytes)
+{
+    MtCxStageReceive(context,data,bytes,FALSE);
+}
+
+static void MtCxNetworkReceived(void *context,const uint8_t *data,uint32_t bytes)
+{
+    MtCxStageReceive(context,data,bytes,TRUE);
+}
+
+static void MtCxDataPortChanged(void *context,uint64_t generation)
+{
+    MT_CX_PACKETS *packets=context;
+    WdfSpinLockAcquire(packets->lock);
+    packets->data_generation=packets->armed ? generation : 0;
+    WdfSpinLockRelease(packets->lock);
 }
 
 NTSTATUS MtCxPacketsInitialize(WDFDEVICE device)
@@ -151,6 +172,7 @@ VOID MtCxPacketsArm(WDFDEVICE device,mt_radio_session *radio)
 {
     MT_CX_PACKETS *packets=MtGetPackets(device);
     mt_radio_station_set_eapol_receiver(radio,MtCxEapolReceived,packets);
+    mt_radio_station_set_data_receiver(radio,MtCxNetworkReceived,MtCxDataPortChanged,packets);
     WdfSpinLockAcquire(packets->lock);
     packets->armed=TRUE;
     WdfSpinLockRelease(packets->lock);
@@ -182,6 +204,7 @@ VOID MtCxPacketsStop(WDFDEVICE device)
     if (!packets || !packets->timer) return;
     WdfSpinLockAcquire(packets->lock);
     packets->armed=packets->ready_for_tx=packets->associated=FALSE;
+    packets->data_generation=0;
     packets->tx.count=packets->rx.count=0;
     ++packets->tx_generation;
     WdfSpinLockRelease(packets->lock);
@@ -221,11 +244,13 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
     }
     tx.length=0;
     tx.protection=MT_EAPOL_REQUIRE_CCMP;
+    tx.data_generation=0;
     generation=packets->tx_generation;
     if (packets->tx.count) {
         const MT_CX_FRAME *frame=&packets->tx.frames[packets->tx.first];
         tx.length=frame->length;
         tx.protection=frame->protection;
+        tx.data_generation=frame->data_generation;
         RtlCopyMemory(tx.data,frame->data,tx.length);
     }
     WdfSpinLockRelease(packets->lock);
@@ -242,7 +267,12 @@ static VOID MtCxPacketWork(WDFWORKITEM work)
             if (radio->runtime->data_rx.tail==tail || !radio->ready) break;
         }
     }
-    if (tx.length) result=mt_radio_station_send_eapol(radio,tx.data,tx.length,tx.protection);
+    if (tx.length) {
+        if (!tx.data_generation) result=mt_radio_station_send_eapol(radio,tx.data,tx.length,tx.protection);
+        else if (tx.data_generation==radio->station_generation)
+            result=mt_radio_station_send_data(radio,tx.data,tx.length);
+        else result=MT_INVALID;
+    }
     ctx->writes_enabled=FALSE;
     WdfWaitLockRelease(ctx->lifecycle_lock);
 
@@ -287,7 +317,9 @@ static VOID MtCxTxAdvance(NETPACKETQUEUE queue)
                     }
                     if (device->ready_for_tx) {
                         MT_CX_FRAME *frame=MtCxNextFrame(&device->tx);
-                        frame->length=MtCxCopyTx(&context->address,fragments,packet,frame->data);
+                        const BOOLEAN data_allowed=device->data_generation!=0 && action==DOT11_EXEMPT_NO_EXEMPTION;
+                        frame->length=MtCxCopyTx(&context->address,fragments,packet,frame->data,data_allowed);
+                        frame->data_generation=MtCxEapolFrame(frame->data,frame->length) ? 0 : device->data_generation;
                         frame->protection=action==DOT11_EXEMPT_ALWAYS ? MT_EAPOL_CLEAR :
                             action==DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE ? MT_EAPOL_CLEAR_WHEN_UNKEYED :
                             MT_EAPOL_REQUIRE_CCMP;
@@ -312,7 +344,8 @@ static VOID MtCxRxAdvance(NETPACKETQUEUE queue)
     while (context->active && device->associated && device->rx.count &&
            packets->BeginIndex!=packets->EndIndex && fragments->BeginIndex!=fragments->EndIndex) {
         const MT_CX_FRAME *frame=&device->rx.frames[device->rx.first];
-        (void)MtCxCopyRx(&context->address,packets,fragments,frame->data,frame->length);
+        if (!frame->data_generation || frame->data_generation==device->data_generation)
+            (void)MtCxCopyRx(&context->address,packets,fragments,frame->data,frame->length);
         MtCxPopFrame(&device->rx);
     }
     WdfSpinLockRelease(device->lock);

@@ -130,7 +130,7 @@ static NTSTATUS MtCxCreateStation(WDFDEVICE device, NETADAPTER_INIT *init)
     NetAdapterSetCurrentLinkLayerAddress(adapter, &mac);
     NetAdapterSetLinkLayerMtuSize(adapter, 1500);
     NET_ADAPTER_TX_CAPABILITIES_INIT(&tx, 1);
-    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, MT_STATION_EAPOL_ETH_BYTES+4u, 1);
+    NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED(&rx, MT_STATION_ETH_BYTES+4u, 1);
     NetAdapterSetDataPathCapabilities(adapter, &tx, &rx);
     NET_ADAPTER_LINK_STATE_INIT_DISCONNECTED(&disconnected);
     NetAdapterSetLinkState(adapter, &disconnected);

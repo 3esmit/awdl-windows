@@ -26,7 +26,8 @@ typedef struct mt_radio_rx_snapshot {
     uint32_t values[3];
 } mt_radio_rx_snapshot;
 typedef void (*mt_radio_survey_observer)(void *,const uint8_t *,uint32_t);
-typedef void (*mt_radio_eapol_receiver)(void *,const uint8_t *,uint32_t);
+typedef void (*mt_radio_frame_receiver)(void *,const uint8_t *,uint32_t);
+typedef void (*mt_radio_port_observer)(void *,uint64_t);
 typedef struct mt_radio_session {
     mt_mcu_runtime *runtime;
     mt_chip *chip;
@@ -39,7 +40,7 @@ typedef struct mt_radio_session {
     mt_tx_init_result tx;
     mt_fw_result firmware;
     uint32_t attempted, ready, stopped, stage, fcs;
-    uint32_t station_context; /* Secondary DEV/BSS acknowledged, still unassociated. */
+    uint32_t station_context; /* Secondary DEV/BSS acknowledged. */
     uint32_t awdl_pending_address; /* Station first boot leaves the monitor without a client identity. */
     uint8_t awdl_address[6];
     int32_t error, stop_error;
@@ -50,9 +51,13 @@ typedef struct mt_radio_session {
     uint32_t survey_skip;
     mt_station_join join;
     mt_station_key station_keys[MT_STATION_KEY_ROLES];
-    uint32_t station_cipher_configured;
-    mt_radio_eapol_receiver eapol_receiver;
+    uint64_t station_generation;
+    uint32_t station_cipher_configured,station_authorized;
+    mt_radio_frame_receiver eapol_receiver;
     void *eapol_context;
+    mt_radio_frame_receiver data_receiver;
+    mt_radio_port_observer data_port_observer;
+    void *data_context;
     uint32_t station_bound, station_sequence, station_tx_pending, station_token, station_rx_skip;
 } mt_radio_session;
 /* Caller-owned zeroed, stable, nonpaged session. Serialized at passive level
@@ -119,14 +124,22 @@ MT_API int mt_radio_station_begin(mt_radio_session *,const uint8_t bssid[6],cons
 MT_API int mt_radio_station_step(mt_radio_session *);
 MT_API int mt_radio_station_poll(mt_radio_session *,uint8_t *,uint32_t,uint8_t *,uint32_t);
 MT_API int mt_radio_station_cancel(mt_radio_session *);
-/* A validated, whole Windows request for the associated BSS. Firmware
- * acknowledgement installs the keys but leaves the data port closed. */
+/* A validated, whole Windows request for the associated BSS. A changed key
+ * invalidates the previous controlled-port authorization. */
 MT_API int mt_radio_station_change_keys(mt_radio_session *,const mt_station_key_change *,uint32_t count,int install);
+/* Serialized kernel-only admission. The caller must have Windows port
+ * authorization for this exact generation. Association and keys alone
+ * do not provide it. Never expose this operation to the AWDL helper. */
+int mt_radio_station_set_authorized(mt_radio_session *,uint64_t generation,int authorized);
+/* The observer discards queued data from earlier generations. Zero closes the port. */
+void mt_radio_station_set_data_receiver(mt_radio_session *,mt_radio_frame_receiver,mt_radio_port_observer,void *);
+void mt_radio_station_clear_data(mt_radio_session *);
+int mt_radio_station_send_data(mt_radio_session *,const uint8_t *,uint32_t);
 enum mt_eapol_protection { MT_EAPOL_REQUIRE_CCMP, MT_EAPOL_CLEAR, MT_EAPOL_CLEAR_WHEN_UNKEYED };
 /* Driver-internal controlled-port traffic only. Outgoing bytes are accepted
  * only for the current bound peer. The receiver gets an ephemeral Ethernet
  * frame for the OS supplicant, under the existing radio serialization. */
-void mt_radio_station_set_eapol_receiver(mt_radio_session *,mt_radio_eapol_receiver,void *);
+void mt_radio_station_set_eapol_receiver(mt_radio_session *,mt_radio_frame_receiver,void *);
 MT_API int mt_radio_station_send_eapol(mt_radio_session *,const uint8_t *,uint32_t,enum mt_eapol_protection);
 /* WCID fixed to initialized monitor BSS WCID19. Policy checked on every submit;
  * token acceptance is not an over-air ACK or peer receipt. */
