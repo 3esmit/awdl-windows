@@ -52,6 +52,15 @@ The installer stages a verified copy in `%ProgramFiles%\AWDL-MT7925-Recovery\can
 
 Use a signed copy of the experimental [WiFiCx package](build-driver.md#experimental-wificx-image) in a folder with just `mt7925_wificx.inf`, `mt7925_wificx.sys`, and `mt7925_wificx.cat`. The managed trial accepts the working stock driver or this project's pinned dedicated INF as its starting point. It exports and verifies whichever package was running so the trial can return to that exact driver.
 
+Create a local test-signed package from a reviewed unsigned build with the [lab packaging tool](../tools/Prepare-ManagedLabPackage.ps1). Use the unsigned SYS digest from the build you verified.
+
+```powershell
+.\tools\Prepare-ManagedLabPackage.ps1 -UnsignedBuild $build -UnsignedDriverHash $unsignedHash `
+    -Output $newLabDirectory -SignTool $tools.SignTool
+```
+
+The tool signs the SYS first and generates the catalog from that file and the pinned INF. The output contains the three install files under `package`, a public certificate and a signing report with the signed SYS hash. It deletes the temporary personal signing key after use. The lab machine must explicitly trust the new certificate before installation. Check the trust of the original driver's catalog too, since the rollback procedure verifies it. [Windows driver test signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages)
+
 ```powershell
 .\tools\Driver.ps1 -PackageKind Managed -Action Install -Package $package -SignerThumbprint $signer @tools
 .\tools\Driver.ps1 -Action Check

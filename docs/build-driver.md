@@ -60,4 +60,4 @@ Add `--station-package` to build the experimental network-class INF for the same
 
 ## Signing and installation
 
-**We have no production driver-signing keys.** This build creates no catalog and performs no signing, installation or hardware access. Passing INF validation does not certify the driver. Keep the unsigned build separate from any signed test package. A signed SYS has a different hash. See [driver installation and recovery](driver.md) for the requirements before testing on a dedicated adapter.
+**We have no production driver-signing keys.** This build produces the unsigned inputs for the separate [managed lab packaging step](driver.md#try-the-managed-wi-fi-package). Passing INF validation does not certify the driver. Use the signed SYS hash from the lab package when starting a radio session. See [driver installation and recovery](driver.md) for the lab requirements.
