@@ -62,6 +62,10 @@ For the [standalone session](session.md#start) only, the opt-in start command is
 
 ## What simultaneous operation would require
 
+Use [the station check](../tools/Test-MT7925Station.ps1) before a shared-radio transfer test. It matches the Windows-managed network interface to the exact MT7925 PnP instance. On the current dedicated driver the expected result is `ManagedStation = False`. A connected Ethernet adapter does not affect that result.
+
+With a managed driver and a consenting test endpoint, run the script with `-TargetIPv4` and `-TargetPort` before and during an AirDrop transfer. The optional TCP check binds both the MT7925's local address and its Windows interface index. A successful connection proves the station can carry this traffic, while the separate AWDL transfer and hardware identity evidence establish coexistence. Run the station check again after stopping AWDL. [Microsoft Winsock interface selection](https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options)
+
 The driver still needs router association, authentication and a network data path. Selecting the same channel as the router only removes the need to retune. A router on a different channel requires scheduling to keep its connection alive during AWDL traffic. To use Windows' existing network chooser, a driver would also have to expose a managed interface to Windows. See Microsoft's [WiFiCx overview](https://learn.microsoft.com/en-us/windows-hardware/drivers/netcx/wifi-wdf-class-extension-wificx).
 
 A valid test would keep an active router connection on this same physical card while sending and receiving files over AWDL. It would verify the route, sustained connectivity, both transfers and recovery after the session ends. An Ethernet connection or a second radio cannot establish that result. We have not achieved it with this driver.
