@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified 2026-12-19: opt in to an unassociated station on a fixed channel.
+// Modified 2026-12-19: optional router check on the unassociated station.
 #include <iostream>
 #include <memory>
 #include "mt7925_device.h"
@@ -16,6 +16,19 @@ int number(const std::wstring& s) {
   size_t end=0;int n=std::stoi(s,&end);
   if(end!=s.size())throw std::runtime_error("invalid numeric argument");return n;
 }
+mt7925::Bytes selected_ssid() {
+  // The controller supplies one network name without putting it in the
+  // command line, radio diagnostics or a temporary file.
+  wchar_t name[33]{};
+  const DWORD n=GetEnvironmentVariableW(L"AWDL_ROUTER_SSID",name,33);
+  SetEnvironmentVariableW(L"AWDL_ROUTER_SSID",nullptr);
+  mt7925::Bytes ssid(32);
+  const int size=n && n<=32 ? WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,int(n),
+      reinterpret_cast<char*>(ssid.data()),32,nullptr,nullptr) : 0;
+  if(!size)throw std::runtime_error("--check-router requires AWDL_ROUTER_SSID (1..32 UTF-8 bytes)");
+  ssid.resize(size);
+  return ssid;
+}
 }
 int wmain(int argc,wchar_t** argv) {
   if(argc==1 || (argc==2 && std::wstring(argv[1])==L"--help")) {
@@ -23,6 +36,8 @@ int wmain(int argc,wchar_t** argv) {
       "--run --firmware DIR --country XX --channel N --power-half-dbm N\n"
       "Optional: --environment 0|1|2, --seconds 1..600, --fixed-channel (bounded trial). Legacy OFDM, 20 MHz.\n"
       "--station-context requires --fixed-channel, --seconds and a v2 driver. Adds an unassociated station beside the monitor.\n"
+      "--check-router requires --station-context and AWDL_ROUTER_SSID. Only checks for matching beacons, never joins.\n"
+      "--match-5ghz listens for that router before station setup. Uses 149 or 44 if matched, otherwise stays on channel 6.\n"
       "--stop-file PATH permits the trial supervisor to request a graceful STOP.\n"
       "--capture PATH records filtered frame headers (32 MiB maximum); TX is local acceptance only.\n"
       "--run starts firmware/monitor and allows client RF transmission. Never installs or elevates.\n"
@@ -32,11 +47,16 @@ int wmain(int argc,wchar_t** argv) {
   try {
     mt7925::Config c{{'0','0'},0,0,0,20,0,0};
     std::filesystem::path folder,stop_file,capture_file;bool run=false,country=false,channel=false,power=false,env=false;
-    int seconds=0;bool fixed_channel=false,station_context=false;
+    int seconds=0;bool fixed_channel=false,station_context=false,check_router=false,match_5ghz=false;
     for(int i=1;i<argc;++i) {
       const std::wstring key=argv[i];
       if(key==L"--run" && !run){run=true;continue;}
       if(key==L"--fixed-channel" && !fixed_channel){fixed_channel=true;continue;}
+      if(key==L"--match-5ghz" && !match_5ghz){match_5ghz=true;continue;}
+      if(key==L"--check-router") {
+        if(check_router)throw std::runtime_error("duplicate --check-router");
+        check_router=true;continue;
+      }
       if(key==L"--station-context") {
         if(station_context)throw std::runtime_error("duplicate --station-context");
         station_context=true;continue;
@@ -59,6 +79,9 @@ int wmain(int argc,wchar_t** argv) {
     }
     if(station_context && !fixed_channel)throw std::runtime_error("--station-context requires --fixed-channel");
     if(station_context && !seconds)throw std::runtime_error("--station-context requires --seconds");
+    if(check_router && !station_context)throw std::runtime_error("--check-router requires --station-context");
+    if(match_5ghz && (!check_router || c.primary!=6))throw std::runtime_error("--match-5ghz requires --check-router and --channel 6");
+    auto ssid=check_router ? selected_ssid() : mt7925::Bytes{};
     if(!run || folder.empty() || !country || !channel || !power)throw std::runtime_error("explicit --run and required configuration missing");
     if(!stop_file.empty() && (!stop_file.is_absolute() || !seconds || mt7925::stop_file_present(stop_file)))
       throw std::runtime_error("stop file requires an absent absolute path and a bounded runtime");
@@ -80,10 +103,17 @@ int wmain(int argc,wchar_t** argv) {
     if(!pipe.valid())throw std::runtime_error("radio pipe unavailable (another backend may be running)");
     if(!SetConsoleCtrlHandler(interrupted,TRUE))throw mt7925::win_error("register stop handler");
     mt7925::Device driver;
-    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),station_context);
+    mt7925::Bridge session(driver,c.primary,stopping,std::chrono::milliseconds(2000),fixed_channel,capture.get(),station_context,
+                            std::cerr,std::move(ssid));
     std::exception_ptr failure;
     try {
       session.start(request);
+      if(match_5ghz) {
+        const auto choice=session.match_router_channel([]{return GetTickCount64();});
+        c.primary=choice.awdl;
+        std::cout<<"MT7925 router primary "<<choice.router<<std::endl;
+        std::cout<<"MT7925 fixed channel "<<c.primary<<std::endl;
+      }
       std::cout<<"Local radio initialized; waiting for AWDL client. Hardware peer ACK/transfer unverified."<<std::endl;
       std::cerr<<"SET_ADDRESS waits for firmware OMAC update before accepting the client's source.\n";
       mt7925::serve(pipe,session,uint8_t(c.primary),stop_requested);
@@ -92,7 +122,10 @@ int wmain(int argc,wchar_t** argv) {
     } catch(...) {failure=std::current_exception();}
     stop_requested=true;
     // serve has joined the polling worker; this report does not call the driver.
-    try {std::cerr<<"Native RX diagnostics JSON: ";session.rx_diagnostics().write_json(std::cerr);std::cerr<<'\n';}
+    try {
+      session.report_router(std::cerr);
+      std::cerr<<"Native RX diagnostics JSON: ";session.rx_diagnostics().write_json(std::cerr);std::cerr<<'\n';
+    }
     catch(...) {std::cerr<<"Native RX diagnostics output failed.\n";}
     // Also attempted after a failed START. Kernel handle cleanup is a fallback,
     // not a substitute for reporting a failed explicit stop.

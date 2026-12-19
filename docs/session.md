@@ -30,7 +30,7 @@ Wait for **Ready on awdl0**. The interface index shown is the IPv6 scope for lin
 
 ## Choose one channel
 
-The default is channel 6 on 2.4 GHz, the configuration used for the iPhone tests. The standalone controller can also select channel 44 or 149 on 5 GHz. Both helpers must come from this branch. They use the same fixed channel for the whole session. The driver can reject a channel under the device's local regulatory rules.
+The default is channel 6 on 2.4 GHz, the configuration used for the iPhone tests. The standalone controller can also select channel 44 or 149 on 5 GHz. Both helpers must come from this branch. They stay on the same fixed channel once AWDL starts. The driver can reject a channel under the device's local regulatory rules.
 
 For example, to test the [unassociated station](hardware.md#station-context-experiment) on a permitted channel 44, replace the Start command above with the following command.
 
@@ -38,7 +38,27 @@ For example, to test the [unassociated station](hardware.md#station-context-expe
 .\tools\Session.ps1 -Action Start @session -Channel 44 -StationContext
 ```
 
-The daemon advertises the selected channel in every availability slot. Discovery still requires overlap with the peer's schedule. This setup cannot join the router even if it uses the same channel. Channel 44 and 149 have only been tested offline.
+The daemon advertises the selected channel in every availability slot. Discovery still requires overlap with the peer's schedule. This setup cannot join the router even if it uses the same channel. [Channel 149](hardware.md#channel-149-hardware-test) has been tested on hardware. Channel 44 has only been tested offline.
+
+## Check one router
+
+The station experiment accepts one visible network name of 1 to 32 UTF-8 bytes. Enter the exact SSID including spaces. It never asks for a password. Use the same verified bundle and station-capable driver as above. Choose one of the following commands per session.
+
+```powershell
+$network = Read-Host 'Wi-Fi network name'
+# Check the router on a known AWDL channel.
+.\tools\Session.ps1 -Action Start @session -StationContext -RouterSsid $network -Channel 44
+# Or listen for its 5 GHz channel before starting AWDL.
+.\tools\Session.ps1 -Action Start @session -StationContext -RouterSsid $network -Match5GHz
+```
+
+`-Match5GHz` starts with the channel 6 fallback. Before creating either the station or the AWDL link, the helper listens for up to half a second each on channels 149, 44, 36, 40, 48, 153, 157, 161 and 165, subject to driver policy. It skips DFS channels, sends no probes and stops at the first matching beacon. A match on 149 or 44 selects that channel for both interfaces. Otherwise the session uses channel 6 and reports whether it found the router elsewhere. This choice is fixed until shutdown.
+
+Only matching beacons read from the driver **after** the station acknowledgement count toward the final result. The receive queue has no arrival timestamp and can contain earlier frames. The [parser](../radio/mt7925_station.h) checks the network name, beacon addresses, receive frequency, advertised primary channel and security fields. The controller reports a count and whether the network advertises WPA2-Personal with CCMP for both pairwise and group traffic. Conflicting security declarations or different access points with that name on the selected channel produce an ambiguous result. An unseen network could be hidden or outside the tested channels.
+
+The controller passes the name to the radio helper through the process environment at launch. It restores the previous value before starting the daemon. The check keeps network names and router addresses out of its output and keeps beacons out of the AWDL pipe. A beacon cannot establish identity, association or internet connectivity.
+
+The driver checks the selected channel's transmit policy separately during station setup. If the device can listen on 44 or 149 but cannot transmit there, setup stops. The controller does not try a second channel after the station request.
 
 ## Stop and repeat
 

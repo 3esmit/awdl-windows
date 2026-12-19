@@ -7,7 +7,7 @@ The tested setup is an x64 PC with a MediaTek MT7925, hardware ID `PCI\VEN_14C3&
 | Stock Windows MediaTek driver, as tested | Available | No AWDL interface |
 | This dedicated driver, idle | Unavailable | Ready for an explicit session |
 | This driver with the radio helper and OWL running | Unavailable | IPv6 link through Wintun |
-| Experimental station context | Unassociated, no router traffic | Two peers observed on channel 6 |
+| Experimental station context | Router beacons only, unassociated | Peers observed on channels 6 and 149 |
 
 ## Why the Wi-Fi tile can disappear
 
@@ -17,7 +17,7 @@ The virtual `awdl0` interface is for peer traffic. It supplies no router associa
 
 ## Station context experiment
 
-The default session uses one interface. With the optional `-StationContext` switch the [session controller](../tools/Session.ps1) asks the [radio helper](../radio/mt7925_bridge.h) to reserve a second interface on the same channel. The experiment checks whether the firmware accepts the two configurations together. It does not scan, request credentials, join a network or create a Windows Wi-Fi adapter.
+The default session uses one interface. With the optional `-StationContext` switch the [session controller](../tools/Session.ps1) asks the [radio helper](../radio/mt7925_bridge.h) to reserve a second interface on the same channel. The experiment checks whether the firmware accepts the two configurations together. A separate [router check](session.md#check-one-router) can listen for a selected network. Neither option requests credentials, joins a network or creates a Windows Wi-Fi adapter.
 
 The [driver](../driver/mt7925/radio_session.c) first assigns the random AWDL address to interface 0. It then uses the permanent address reported by the card for station 1. It waits for firmware acknowledgement at each step. The two interfaces use separate hardware table entries, 19 and 18. The layout follows the pinned mt76 [interface allocation](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt7925/main.c#L377-L443) and [firmware commands](https://github.com/openwrt/mt76/blob/467ae2e3f190baf737e15e318906da0dc7d0ab91/mt76_connac_mcu.c#L1194-L1303).
 
@@ -41,6 +41,12 @@ The C harness runs the driver request handler and channel policy against simulat
 On December 19, 2026, a one-minute Windows 11 session ran on the MT7925 listed above. A local test package used a distinct INF name and version 0.0.3.1 for rollback. The firmware acknowledged the two device addresses, station BSS and channel configuration. Windows brought up the IPv6 link on `awdl0`. The final daemon report showed two peers, 953 received AWDL action frames and zero received data frames. These counts do not identify either peer or establish file transfer.
 
 The radio reported a clean STOP, the virtual adapter disappeared and the original dedicated driver was restored. The signed SYS digest matched the original package. Ethernet remained the internet connection. We did not associate with an access point, test a file transfer in this configuration or operate on 5 GHz. The next hardware milestones are an AirDrop transfer with the second interface present and a verified router connection over that same physical card.
+
+### Channel 149 hardware test
+
+On December 19, 2026, a second 90-second session found the selected 5 GHz network on channel 149, used the same channel for AWDL and got the station acknowledgement. The helper counted 849 matching beacons after setup. Its initial security check grouped multiple conditions under `other-security`. This result cannot identify the specific condition or establish that the router needs reconfiguration.
+
+The AWDL daemon briefly saw one peer and received 146 action frames and 12 data frames. The independent RustyFiles test profile showed both context menu commands while the interface was up. They disappeared on reopening the menus after shutdown. There was no file transfer, peer identification, router association or IP traffic through the router in this test. The temporary driver and trust were removed and the original dedicated driver was verified after a clean stop.
 
 ### Repeating the experiment
 

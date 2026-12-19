@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified 2026-12-19: exercise the optional station context and its acknowledgement.
+// Modified 2026-12-19: exercise the optional station, acknowledgement and router check.
 #include <cstdio>
 #include <deque>
 #include <sstream>
@@ -300,6 +300,86 @@ Bytes rx_record(const Bytes& f,size_t rt=9) {
   Bytes p(8+rt);p[0]=2;put32(p,4,uint32_t(rt+f.size()));
   p[10]=uint8_t(rt);p[11]=uint8_t(rt>>8);p.insert(p.end(),f.begin(),f.end());return p;
 }
+void router_tests(){
+  const Bytes target={'H','o','m','e'};
+  const Bytes own(address.begin(),address.end());
+  const Bytes filter(bssid.begin(),bssid.end());
+  const auto active=[] {return false;};
+  const std::chrono::milliseconds budget{200};
+  std::ostringstream events;
+  Fake device;device.station_context=true;
+  rejects([&]{Bridge bad(device,6,active,budget,true,nullptr,false,events,target);},"router requires station");
+  rejects([&]{Bridge bad(device,6,active,budget,true,nullptr,true,events,Bytes(33));},"SSID bound enforced");
+  Bridge bridge(device,6,active,budget,true,nullptr,true,events,target);
+  Bytes beacon(36);
+  beacon[0]=0x80;beacon[32]=100;beacon[34]=0x11;
+  std::fill_n(beacon.begin()+4,6,uint8_t(0xff));
+  beacon[10]=beacon[16]=2;beacon[15]=beacon[21]=0x71;
+  beacon.insert(beacon.end(),{0,4,'H','o','m','e',3,1,6,48,18,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2});
+  for(uint32_t ch:{149u,44u,36u,0u}) {
+    Fake radio;radio.station_context=true;
+    Bridge match(radio,6,active,budget,true,nullptr,true,events,target);
+    // One poll per channel, including a stale frame from the wrong frequency.
+    auto fixture=[&](uint32_t primary) {
+      auto f=beacon;f[44]=uint8_t(primary);
+      auto p=rx_record(f,14);put32(p,12,10);put32(p,18,(5000+5*primary)|(0x100u<<16));
+      return p;
+    };
+    if(ch!=149)radio.receive.push_back(fixture(44));
+    if(ch==36)radio.receive.push_back(fixture(149));
+    if(ch)radio.receive.push_back(fixture(ch));
+    uint64_t tick=0;
+    const auto choice=match.match_router_channel([&]{return tick+=250;});
+    const auto expected=ch==44 || ch==149 ? ch : 6u;
+    check(choice.router==ch && choice.awdl==expected && radio.channel==expected,"router channel or fallback applied");
+    std::ostringstream before;match.report_router(before);
+    check(before.str()=="MT7925 router check unseen beacons=0\n" && radio.address_calls==0 && radio.tx_count==0,
+          "listening never transmits, creates a station or counts toward concurrent visibility");
+    command(match,RADIO_LINK_SET_ADDRESS,own);
+    rejects([&]{match.match_router_channel([]{return 0;});},"router channel selection cannot disturb an active station");
+    rejects([&]{command(match,RADIO_LINK_SET_CHANNEL,{uint8_t(expected==6?44:6)});},"selected channel is fixed");
+    if(expected!=6) {
+      radio.receive.push_back(fixture(ch));check(match.poll().empty(),"matched 5GHz beacon stays local");
+      std::ostringstream after;match.report_router(after);
+      check(after.str()=="MT7925 router check wpa2-psk-ccmp beacons=1\n","fresh beacon on selected channel");
+    }
+  }
+  Fake wrong;wrong.wrong_channel=true;
+  Bridge failed(wrong,6,active,budget,true,nullptr,true,events,target);
+  rejects([&]{failed.match_router_channel([]{return 0;});},"mismatched retune reply aborts before transmission");
+  Bridge cancelled(wrong,6,[]{return true;},budget,true,nullptr,true,events,target);
+  rejects([&]{cancelled.match_router_channel([]{return 0;});},"cancelled router selection stops promptly");
+  auto feed=[&](const Bytes& f) {
+    auto p=rx_record(f,14);put32(p,12,10);put32(p,18,2437u|(0x80u<<16));
+    device.receive.push_back(p);bool consumed=false;
+    check(bridge.poll(&consumed).empty() && consumed,"beacon stays out of AWDL even without a filter");
+  };
+  auto report=[&] {std::ostringstream out;bridge.report_router(out);return out.str();};
+  feed(beacon);
+  command(bridge,RADIO_LINK_SET_ADDRESS,own);
+  auto other=beacon;other[38]='h';feed(other);
+  device.channel=44;feed(beacon);device.channel=6;
+  check(report()=="MT7925 router check unseen beacons=0\n","ignore pre-ACK, other SSID and stale radio channel");
+  feed(beacon);
+  command(bridge,RADIO_LINK_SET_BSSID_FILTER,filter);
+  feed(beacon);
+  check(report()=="MT7925 router check wpa2-psk-ccmp beacons=2\n","matches stay separate from the AWDL filter");
+  const auto& rx=bridge.rx_diagnostics();
+  check(rx.returned_frames==0 && rx.capture_submitted==0 && rx.classes[RxDiagnostics::Bssid].count==5,
+        "router frames never go to peer or capture");
+  std::ostringstream diag;rx.write_json(diag);
+  check(diag.str().find("header_hex")==std::string::npos && events.str().find("Home")==std::string::npos,
+        "beacon source and name stay out of diagnostics");
+  device.receive.push_back(record());
+  check(bridge.poll()==packet(),"AWDL reception continues between router beacons");
+  command(bridge,RADIO_LINK_TX,packet());
+  check(device.tx_count==1,"router check adds no transmitter");
+  other=beacon;other[15]=other[21]=0x72;feed(other);
+  check(report()=="MT7925 router check ambiguous beacons=3\n","shared SSID cannot select a unique router");
+  RouterCheck legacy({});std::ostringstream out;legacy.report(out);
+  check(out.str().empty(),"no router output by default");
+  bridge.stop();
+}
 void rx_diagnostic_tests(){
   Fake device;Bridge bridge(device,6,[]{return false;});
   auto feed=[&](const Bytes& f,size_t rt=9){device.receive.push_back(rx_record(f,rt));return bridge.poll();};
@@ -493,6 +573,7 @@ int main(){
   try {
     std::puts("codec");codec_tests();std::puts("bridge");bridge_tests();
     std::puts("station context");station_tests();
+    std::puts("selected router");router_tests();
     std::puts("hash");hash_tests();std::puts("pipe");pipe_tests();std::puts("stop");stop_tests();
     std::puts("capture");capture_tests();
     std::puts("receive backlog");receive_backlog_tests();

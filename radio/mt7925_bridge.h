@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Modified 2026-12-19: require a v2 acknowledgement for the optional station context.
+// Modified 2026-12-19: check the selected router alongside a v2 station.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -9,6 +9,7 @@
 #include <mutex>
 #include <thread>
 #include "mt7925_codec.h"
+#include "mt7925_station.h"
 #include "pipe_server.h"
 #include "frame_capture.h"
 #include "mt7925_rx_diagnostics.h"
@@ -34,6 +35,36 @@ inline void backpressure_pause() {
   if(timer && SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE) && WaitForSingleObject(timer,1000)==WAIT_OBJECT_0)return;
   std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
+// Keep one requested network in memory for this session only. A shared name or
+// changing security declaration cannot identify one router for a later join.
+class RouterCheck {
+  Bytes ssid_;
+  std::optional<RouterBeacon> first_;
+  bool ambiguous_=false;
+  uint64_t count_=0;
+public:
+  explicit RouterCheck(Bytes ssid):ssid_(std::move(ssid)) {
+    if(ssid_.size()>32)throw std::runtime_error("router SSID exceeds 32 bytes");
+  }
+  bool enabled() const {return !ssid_.empty();}
+  bool on_channel(std::span<const uint8_t> packet,uint32_t channel) const {
+    return router_beacon(packet,channel,ssid_).has_value();
+  }
+  void observe(std::span<const uint8_t> packet,uint32_t channel) {
+    const auto match=router_beacon(packet,channel,ssid_);
+    if(!match)return;
+    if(!first_)first_=match;
+    if(first_->bssid!=match->bssid || first_->security!=match->security)ambiguous_=true;
+    ++count_;
+  }
+  void report(std::ostream& out) const {
+    if(!enabled())return;
+    const char* status=!first_ ? "unseen" : ambiguous_ ? "ambiguous" :
+        first_->security==RouterSecurity::Wpa2Personal ? "wpa2-psk-ccmp" : "other-security";
+    out<<"MT7925 router check "<<status<<" beacons="<<count_<<'\n';
+  }
+};
+
 // The production Device and offline model share the exact bridge consumer.
 // Only one command reader is allowed; POLL is serviced by a separate thread.
 template<class Driver> class Bridge {
@@ -48,6 +79,7 @@ template<class Driver> class Bridge {
   std::function<bool()> stopping_;
   std::chrono::milliseconds budget_;
   FrameCapture* capture_;
+  RouterCheck router_;
   RxDiagnostics rx_;
   Reply call(uint32_t op,std::span<const uint8_t> p={}) {
     std::lock_guard lock(io_);return driver_.call(op,p);
@@ -71,10 +103,12 @@ template<class Driver> class Bridge {
 public:
   Bridge(Driver& driver,uint32_t primary,std::function<bool()> stopping,
          std::chrono::milliseconds budget=std::chrono::milliseconds(2000),bool fixed_channel=false,
-         FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr):
+         FrameCapture* capture=nullptr,bool station_context=false,std::ostream& events=std::cerr,
+         Bytes router_ssid={}):
     driver_(driver),primary_(primary),fixed_channel_(fixed_channel),station_context_(station_context),events_(events),
-    stopping_(std::move(stopping)),budget_(budget),capture_(capture){
+    stopping_(std::move(stopping)),budget_(budget),capture_(capture),router_(std::move(router_ssid)){
     if(station_context_ && !fixed_channel_)throw std::runtime_error("--station-context requires --fixed-channel");
+    if(router_.enabled() && !station_context_)throw std::runtime_error("--check-router requires --station-context");
   }
   Reply start(const Bytes& request) {
     auto r=call(Start,request);healthy(r);
@@ -82,9 +116,52 @@ public:
       throw std::runtime_error("unexpected start result");
     return r;
   }
+  // Called once between START and serve, before the daemon or the station can
+  // transmit. Listen only for the requested SSID and discard every packet.
+  // A same-channel check still needs a fresh beacon after firmware setup.
+  struct ChannelChoice {uint32_t router,awdl;};
+  template<class Clock> ChannelChoice match_router_channel(Clock now) {
+    if(identity_ || !router_.enabled() || primary_!=6)
+      throw std::runtime_error("router channel selection requires an idle station with channel 6 fallback");
+    auto tune=[&](uint32_t ch) {
+      if(stopping_())throw StopRequested();
+      const auto r=call(Channel,channel_request(ch,ch,20));healthy(r);
+      if(r.result==-1)return false; // Outside this device's channel policy.
+      if(r.result || r.primary!=ch || r.center!=ch || r.width!=20)
+        throw std::runtime_error("router channel was not applied");
+      return true;
+    };
+    uint32_t found=0;
+    for(uint32_t ch:{149u,44u,36u,40u,48u,153u,157u,161u,165u}) {
+      if(!tune(ch))continue;
+      const auto until=now()+500;
+      while(now()<until) {
+        if(stopping_())throw StopRequested();
+        const auto r=call(Poll);healthy(r);
+        if(r.primary!=ch || r.center!=ch || r.width!=20)
+          throw std::runtime_error("router channel changed while listening");
+        if(r.result==-1 || r.result==-3 || (!r.result && r.record.empty())) {
+          backpressure_pause();
+          continue;
+        }
+        if(r.result)throw std::runtime_error("router channel check failed");
+        if(router_.on_channel(std::span<const uint8_t>(r.record).subspan(8),ch)) {
+          found=ch;
+          break;
+        }
+      }
+      if(found)break;
+    }
+    // The daemon only supports these two 5 GHz channels. Never advertise
+    // a different channel or change channels after creating the station.
+    if(found==44 || found==149)primary_=found;
+    else if(!tune(6))throw std::runtime_error("cannot restore AWDL fallback channel");
+    return {found,primary_};
+  }
   Reply stop(){return call(Stop);}
   // Only inspect after the receive worker has joined (serve guarantees this).
   const RxDiagnostics& rx_diagnostics() const noexcept {return rx_;}
+  void report_router(std::ostream& out) const {router_.report(out);}
   static uint32_t length(const radio_link_header& h) {
     if(h.reserved || h.length>RADIO_LINK_MAX_PAYLOAD ||
        !((h.type==RADIO_LINK_TX && h.length>=32) ||
@@ -113,7 +190,7 @@ public:
       if(fixed_channel_ && ch!=primary_)throw std::runtime_error("trial channel is fixed; channel change refused");
       auto r=retry(Channel,channel_request(ch,ch,20),-3);
       if(r.primary!=ch || r.center!=ch || r.width!=20)throw std::runtime_error("channel was not applied");
-      primary_=ch;
+      if(!fixed_channel_)primary_=ch;
     } else {
       auto input=tx_request(p,primary_);
       {
@@ -128,6 +205,13 @@ public:
   }
   Bytes poll(bool* consumed_record=nullptr) {
     ++rx_.poll_calls;
+    // An address acknowledgement can arrive between POLL and classification.
+    // Only count reads begun after the station was published.
+    bool check_station=false;
+    if(router_.enabled()) {
+      std::lock_guard lock(policy_);
+      check_station=identity_;
+    }
     auto r=call(Poll);healthy(r);
     if(consumed_record) *consumed_record=!r.record.empty() || r.result==-1;
     // With a fixed valid POLL envelope and full-sized buffers, INVALID while
@@ -148,6 +232,13 @@ public:
     if(frame[0]&3)return dropped(RxDiagnostics::ProtocolVersion,frame);
     if(frame[1]&3)return dropped(RxDiagnostics::DsForm,frame);
     if((frame[0]&12)==4 || (frame[0]&12)==12)return dropped(RxDiagnostics::FrameType,frame);
+    // Infrastructure beacons belong to the station, even before OWL installs
+    // its filter. Never forward them to the AWDL client or frame capture.
+    if(router_.enabled() && frame[0]==0x80) {
+      if(check_station && r.primary==primary_ && r.center==primary_ && r.width==20)
+        router_.observe(p,primary_);
+      return dropped(RxDiagnostics::Bssid,frame);
+    }
     if(std::any_of(bssid_.begin(),bssid_.end(),[](auto b){return b!=0;}) &&
        !std::equal(bssid_.begin(),bssid_.end(),frame.begin()+16))return dropped(RxDiagnostics::Bssid,frame);
     rx_.record(RxDiagnostics::Passed,frame,identity_,source_,bssid_);

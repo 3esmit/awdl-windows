@@ -10,6 +10,8 @@ param(
     [ValidateRange(60,600)][int] $Seconds = 300,
     [switch] $RestartAfterCleanStop,
     [switch] $StationContext,
+    [ValidateNotNullOrEmpty()][string] $RouterSsid,
+    [switch] $Match5GHz,
     [ValidateSet('6','44','149')][string] $Channel = '6'
 )
 
@@ -25,6 +27,15 @@ $digests = @{
 }
 
 function Assert-SessionInputs {
+    if ($Match5GHz -and (!$RouterSsid -or $Channel -ne '6')) {
+        throw '-Match5GHz requires -RouterSsid and the default channel 6 fallback.'
+    }
+    if ($RouterSsid) {
+        if (!$StationContext) { throw '-RouterSsid requires -StationContext.' }
+        if ($RouterSsid.Contains([char]0) -or [Text.UTF8Encoding]::new($false,$true).GetByteCount($RouterSsid) -gt 32) {
+            throw 'Supply a network name with 1 to 32 UTF-8 bytes and no NUL.'
+        }
+    }
     if (!$Bundle -or $Country -cnotmatch '\A[A-Za-z]{2}\z') {
         throw 'Supply -Bundle and the two-letter -Country code where the card is operating.'
     }
@@ -191,11 +202,19 @@ function Start-TimedSession($Source, $Device) {
         $argsRadio = @('--run','--firmware',('"' + $folder + '"'),'--country',$Country.ToUpperInvariant(),
             '--channel',$Channel,'--fixed-channel','--power-half-dbm','20','--seconds',$Seconds,'--stop-file',('"' + $folder + '\stop"'))
         if ($StationContext) { $argsRadio += '--station-context' }
-        $argsDaemon = "-c $Channel -r -t 54"
-        # The daemon already advertises a fixed schedule on channel 6.
-        if ($Channel -ne '6') { $argsDaemon += ' -F' }
+        if ($RouterSsid) { $argsRadio += '--check-router' }
+        if ($Match5GHz) { $argsRadio += '--match-5ghz' }
+        $fixed = $Channel
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $radio = Start-Process @process -FilePath "$folder\winawdl_mt7925.exe" -ArgumentList $argsRadio -RedirectStandardOutput "$folder\radio.log" -RedirectStandardError "$folder\radio.err"
+        # Windows PowerShell 5.1 lacks Start-Process -Environment. Restore the
+        # caller's environment before starting OWL, including on launch failure.
+        $previousSsid = $env:AWDL_ROUTER_SSID
+        try {
+            if ($RouterSsid) { $env:AWDL_ROUTER_SSID = $RouterSsid }
+            $radio = Start-Process @process -FilePath "$folder\winawdl_mt7925.exe" -ArgumentList $argsRadio -RedirectStandardOutput "$folder\radio.log" -RedirectStandardError "$folder\radio.err"
+        } finally {
+            if ($RouterSsid) { $env:AWDL_ROUTER_SSID = $previousSsid }
+        }
         # PowerShell 5.1 needs a retained handle to report a redirected process's exit code.
         $null = $radio.Handle
         while ($timer.Elapsed.TotalSeconds -lt $Seconds -and ![IO.File]::Exists("$folder\stop")) {
@@ -203,6 +222,22 @@ function Start-TimedSession($Source, $Device) {
             if (!$daemon) {
                 if ($timer.Elapsed.TotalSeconds -gt 65) { throw 'Radio startup timed out.' }
                 if (Select-String -LiteralPath "$folder\radio.log" -SimpleMatch 'Local radio initialized' -Quiet) {
+                    if ($Match5GHz) {
+                        $selection = @(Select-String -LiteralPath "$folder\radio.log" -CaseSensitive -Pattern '^MT7925 fixed channel (6|44|149)$')
+                        if ($selection.Count -ne 1) { throw 'Missing or conflicting AWDL channel selection.' }
+                        $fixed = $selection[0].Matches[0].Groups[1].Value
+                        $primary = @(Select-String -LiteralPath "$folder\radio.log" -CaseSensitive -Pattern '^MT7925 router primary (0|36|40|44|48|149|153|157|161|165)$')
+                        if ($primary.Count -ne 1) { throw 'Missing or conflicting router channel result.' }
+                        $detected = $primary[0].Matches[0].Groups[1].Value
+                        $expected = if ($detected -in '44','149') { $detected } else { '6' }
+                        if ($fixed -ne $expected) { throw 'The router and radio channel results disagree.' }
+                        if ($detected -eq '0') { Write-Output 'Selected router not detected on the tested 5 GHz channels.' }
+                        else { Write-Output "Selected router seen on channel $detected before station setup." }
+                        Write-Output "Fixed AWDL channel $fixed."
+                    }
+                    $argsDaemon = "-c $fixed -r -t 54"
+                    # The daemon already advertises a fixed schedule on channel 6.
+                    if ($fixed -ne '6') { $argsDaemon += ' -F' }
                     $daemon = Start-Process @process -FilePath "$folder\awdld.exe" -ArgumentList $argsDaemon -RedirectStandardOutput "$folder\daemon.log" -RedirectStandardError "$folder\daemon.err"
                     $null = $daemon.Handle
                     $linkDeadline = $timer.Elapsed.TotalSeconds + 35
@@ -225,6 +260,18 @@ function Start-TimedSession($Source, $Device) {
         $finished = $true
     } finally {
         Complete-Session $folder $radio $daemon $Device $finished
+    }
+    if ($RouterSsid) {
+        $result = @(Select-String -LiteralPath "$folder\radio.err" -CaseSensitive -Pattern '^MT7925 router check (unseen|ambiguous|other-security|wpa2-psk-ccmp) beacons=(\d+)$')
+        if ($result.Count -ne 1) { throw 'Missing or conflicting router check result.' }
+        $fields = $result[0].Matches[0].Groups
+        $finding = switch ($fields[1].Value) {
+            'unseen' { 'No matching beacon on this channel.' }
+            'ambiguous' { 'Multiple access points or conflicting security settings.' }
+            'other-security' { 'Matching beacon without the expected WPA2-Personal and CCMP declaration.' }
+            'wpa2-psk-ccmp' { 'Matching beacon advertises WPA2-Personal with CCMP.' }
+        }
+        Write-Output "Router check on channel $fixed ($($fields[2].Value) beacons). $finding No connection attempted."
     }
 }
 

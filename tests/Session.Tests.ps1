@@ -51,6 +51,23 @@ Assert-SessionInputs
 $Country = 'B R'
 Assert-Rejected { Assert-SessionInputs } 'two-letter'
 $Country = 'BR'
+$RouterSsid = 'Home'
+$StationContext = $false
+Assert-Rejected { Assert-SessionInputs } 'requires -StationContext'
+$StationContext = $true
+$Match5GHz = $true
+$Channel = '44'
+Assert-Rejected { Assert-SessionInputs } 'default channel 6'
+$Channel = '6'
+Assert-SessionInputs
+$Match5GHz = $false
+$RouterSsid = ([string][char]0xe9)*16
+Assert-SessionInputs
+$RouterSsid += 'x'
+Assert-Rejected { Assert-SessionInputs } '1 to 32'
+$RouterSsid = 'a' + [char]0 + 'b'
+Assert-Rejected { Assert-SessionInputs } 'no NUL'
+$RouterSsid = $null
 $RadioHash = 'not-a-digest'
 Assert-Rejected { Assert-SessionInputs } 'SHA-256'
 
@@ -137,18 +154,36 @@ function Start-Process($FilePath, $ArgumentList, $RedirectStandardOutput, $Redir
     if ($FilePath -eq "$WorkingDirectory\winawdl_mt7925.exe") {
         $run.Folder = $WorkingDirectory
         $run.Args = $ArgumentList
+        if (($ArgumentList -ccontains '--check-router') -ne [bool]$RouterSsid) { throw 'Unexpected router flag' }
+        if (($ArgumentList -ccontains '--match-5ghz') -ne $Match5GHz) { throw 'Unexpected router channel selection' }
+        if ($RouterSsid -and ($env:AWDL_ROUTER_SSID -cne $RouterSsid -or ($ArgumentList -join ' ').Contains($RouterSsid))) {
+            throw 'Expected the test SSID in the radio environment only'
+        }
+        if ($case -eq 'launch-error') { throw 'Mock launch error' }
         $run.Radio = New-FakeProcess 'radio'
-        [IO.File]::WriteAllLines($RedirectStandardOutput, @('Local radio initialized', $stdoutStop))
+        $lines = @()
+        if ($Match5GHz) {
+            $lines += "MT7925 router primary $beaconChannel"
+            $lines += "MT7925 fixed channel $expectedChannel"
+        }
+        [IO.File]::WriteAllLines($RedirectStandardOutput, ($lines + @('Local radio initialized', $stdoutStop)))
         [IO.File]::WriteAllText($RedirectStandardError, "$stderrStop" + [Environment]::NewLine)
         return $run.Radio
     }
     if ($FilePath -ne "$WorkingDirectory\awdld.exe") { throw 'Unexpected executable' }
+    if ($env:AWDL_ROUTER_SSID -cne $initialSsid) { throw 'Router name leaked to daemon' }
     $run.DaemonArgs = $ArgumentList -join ' '
     $run.Daemon = New-FakeProcess 'daemon'
     $line = switch ($case) {
         'station' { $marker }
         'station44' { $marker }
         'station149' { $marker }
+        'router' { "$marker" + [Environment]::NewLine + 'MT7925 router check wpa2-psk-ccmp beacons=25' }
+        'match44' { "$marker" + [Environment]::NewLine + 'MT7925 router check wpa2-psk-ccmp beacons=25' }
+        'match149' { "$marker" + [Environment]::NewLine + 'MT7925 router check ambiguous beacons=2' }
+        'match36' { "$marker" + [Environment]::NewLine + 'MT7925 router check unseen beacons=0' }
+        'unseen' { "$marker" + [Environment]::NewLine + 'MT7925 router check unseen beacons=0' }
+        'absent-report' { $marker }
         'no-interface' { $marker }
         'prefix' { "error: $marker" }
         'suffix' { "$marker failed" }
@@ -167,10 +202,15 @@ function Start-Sleep {
 $marker = 'MT7925 station context ready (unassociated)'
 $RestartAfterCleanStop = $false
 $Seconds = 60
-foreach ($case in 'default','station','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface') {
+$initialSsid = $env:AWDL_ROUTER_SSID
+foreach ($case in 'default','station','station44','station149','monitor44','delayed','missing','prefix','suffix','case','stdout','no-interface','router','unseen','absent-report','launch-error','match44','match149','match36','match-error') {
     $Channel = switch ($case) { 'station149' { '149' } 'station44' { '44' } 'monitor44' { '44' } default { '6' } }
     $StationContext = $case -notin 'default','monitor44'
-    $expected = $case -in 'default','station','station44','station149','monitor44','delayed'
+    $Match5GHz = $case -like 'match*'
+    $beaconChannel = switch ($case) { 'match44' { '44' } 'match149' { '149' } 'match36' { '36' } 'match-error' { '44' } }
+    $expectedChannel = if ($case -in 'match44','match149') { $beaconChannel } else { $Channel }
+    $RouterSsid = if ($Match5GHz -or $case -in 'router','unseen','absent-report','launch-error') { 'Home 5G "office" & test' }
+    $expected = $case -in 'default','station','station44','station149','monitor44','delayed','router','unseen','absent-report','match44','match149','match36'
     $run = @{ Polls=0; Ready=$null; Station=$false }
     $root = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')))).FullName
     try {
@@ -178,18 +218,36 @@ foreach ($case in 'default','station','station44','station149','monitor44','dela
         try {
             Start-TimedSession $root $device | ForEach-Object {
                 if ($_ -like 'Ready on awdl0,*') { $run.Ready = $run.Polls }
+                if ($_ -like 'Router check*') { $run.Router = $_ }
                 if ($_ -eq 'Firmware accepted the second station. It is not connected to a router.') { $run.Station = $true }
             }
-            if (!$expected) { throw "Unexpected successful session in $case" }
+            if (!$expected -or $case -eq 'absent-report') { throw "Unexpected successful session in $case" }
         } catch {
-            if ($expected -or $_.Exception.Message -ne 'Session ended before awdl0 was ready.') { throw }
+            if ($case -eq 'match-error' -and $_.Exception.Message -eq 'The router and radio channel results disagree.') {
+                if ($run.Daemon -or !$run.Radio.Waited) { throw 'Bad channel did not stop before daemon startup' }
+                continue
+            }
+            if ($case -eq 'launch-error' -and $_.Exception.Message -eq 'Mock launch error') {
+                if ($env:AWDL_ROUTER_SSID -cne $initialSsid) { throw 'Name left behind after failure' }
+                continue
+            }
+            if ($case -eq 'absent-report') {
+                if ($_.Exception.Message -ne 'Missing or conflicting router check result.') { throw }
+            } elseif ($expected -or $_.Exception.Message -ne 'Session ended before awdl0 was ready.') { throw }
         }
+        if ($case -eq 'router' -and $run.Router -notlike '*(25 beacons)*WPA2-Personal with CCMP*No connection attempted.') {
+            throw 'Missing selected network result'
+        }
+        if ($case -eq 'unseen' -and $run.Router -notlike '*(0 beacons)*No matching beacon*') {
+            throw 'Missing negative result'
+        }
+        if (!$RouterSsid -and $run.Router) { throw 'Unexpected router output' }
         if ($run.Args -cnotcontains '--fixed-channel' -or ($run.Args -ccontains '--station-context') -ne $StationContext) {
             throw "Wrong radio arguments in $case"
         }
         $i = [array]::IndexOf($run.Args, '--channel')
-        $expectedDaemon = "-c $Channel -r -t 54"
-        if ($Channel -ne '6') { $expectedDaemon += ' -F' }
+        $expectedDaemon = "-c $expectedChannel -r -t 54"
+        if ($expectedChannel -ne '6') { $expectedDaemon += ' -F' }
         if ($i -lt 0 -or $run.Args[$i + 1] -ne $Channel -or $run.DaemonArgs -cne $expectedDaemon) {
             throw "Radio and daemon must both use channel $Channel in $case"
         }

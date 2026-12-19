@@ -1,5 +1,5 @@
 """Offline MSVC build/test. Never opens a device, installs, elevates or starts RF."""
-# Modified 2026-12-19: check station arguments and track the v2-aware address mutation.
+# Modified 2026-12-19: check station arguments, router selection and the v2 acknowledgement.
 import argparse
 import hashlib
 import json
@@ -31,6 +31,7 @@ def main():
     env['LIB'] = os.pathsep.join(map(str, [vc/'lib/x64'] + [sdk/'Lib'/version/d/'x64' for d in ('ucrt','um')]))
     files = ['CMakeLists.txt','build_mt7925.py','winawdl_mt7925.cpp','mt7925_codec.h','mt7925_device.h','mt7925_bridge.h','mt7925_rx_diagnostics.h','mt7925_shutdown.h','mt7925_txpower.h','tests/mt7925_txpower_test.cpp','pipe_server.h','radio_link.h','frame_capture.h','tests/frame_capture_test.cpp','tests/mt7925_bridge_test.cpp','tests/pipe_server_test.cpp']
     files += ['mt7925_txs.h','tests/mt7925_txs_test.cpp']
+    files += ['mt7925_station.h','tests/mt7925_station_test.cpp']
     hashes = {f:hashlib.sha256((source/f).read_bytes()).hexdigest() for f in files}
     report = {'source_sha256':hashes,'compiler':str(compiler),'sdk':version,'commands':[], 'hardware_access':False}
     def run(cmd, cwd):
@@ -40,7 +41,7 @@ def main():
         if result.returncode:raise RuntimeError('build/test command failed')
     try:
         with tempfile.TemporaryDirectory(prefix='mt7925-usermode-') as temp:
-            for filename in ('winawdl_mt7925.cpp','tests/mt7925_bridge_test.cpp','tests/pipe_server_test.cpp','tests/frame_capture_test.cpp','tests/mt7925_txpower_test.cpp','tests/mt7925_txs_test.cpp'):
+            for filename in ('winawdl_mt7925.cpp','tests/mt7925_bridge_test.cpp','tests/pipe_server_test.cpp','tests/frame_capture_test.cpp','tests/mt7925_txpower_test.cpp','tests/mt7925_txs_test.cpp','tests/mt7925_station_test.cpp'):
                 target=out/(Path(filename).stem+'.exe')
                 run([compiler,'/nologo','/std:c++20','/EHsc','/W4','/WX','/MT','/utf-8','/I'+str(source),'/Fe:'+str(target),'/Fo:'+str(Path(temp)/(target.stem+'.obj')),source/filename,'/link','setupapi.lib','bcrypt.lib'],temp)
                 run([target,'--help'] if filename=='winawdl_mt7925.cpp' else [target],temp)
@@ -51,10 +52,21 @@ def main():
                 if trial.returncode != 1 or '--station-context requires '+missing not in trial.stderr:
                     raise RuntimeError('missing required station argument accepted: '+missing)
             report['station_argument_checks'] = 2
+            station = ['--station-context', '--fixed-channel', '--seconds', '60']
+            for flags, name, expected in [([], 'Test', 'requires --station-context'), (station, '', 'requires AWDL_ROUTER_SSID'),
+                    (station, 'é'*17, 'requires AWDL_ROUTER_SSID'), (station, 'é'*16, 'explicit --run'),
+                    (station+['--match-5ghz'], 'Test', 'requires --check-router and --channel 6'),
+                    (station+['--match-5ghz','--channel','44'], 'Test', 'requires --check-router and --channel 6'),
+                    (station+['--check-router'], 'Test', 'duplicate --check-router')]:
+                cmd = [str(out/'winawdl_mt7925.exe'), '--check-router', *flags]
+                trial = subprocess.run(cmd, cwd=temp, env={**env, 'AWDL_ROUTER_SSID': name}, capture_output=True, timeout=5)
+                if trial.returncode != 1 or expected.encode() not in trial.stderr:
+                    raise RuntimeError('router argument check failed: '+expected)
+                report['station_argument_checks'] += 1
             if args.mutations:
                 mutations = [
                     ('source-identity','mt7925_bridge.h','if(!identity_ || !std::equal(source_.begin(),source_.end(),input.begin()+26))','if(false)'),
-                    ('channel-confirmation','mt7925_bridge.h','if(r.primary!=ch || r.center!=ch || r.width!=20)','if(false)'),
+                    ('channel-confirmation','mt7925_bridge.h','if(r.primary!=ch || r.center!=ch || r.width!=20)throw std::runtime_error("channel was not applied");','if(!r.ready)throw std::runtime_error("channel was not applied");'),
                     ('bssid-filter','mt7925_bridge.h','!std::equal(bssid_.begin(),bssid_.end(),frame.begin()+16)','std::equal(bssid_.begin(),bssid_.end(),frame.begin()+16)'),
                     ('reply-ready','mt7925_codec.h','if(r.ready && (!r.attempted','if(!r.ready && (!r.attempted'),
                     ('firmware-hash','mt7925_device.h','if(actual!=expected)','if(actual!=expected && false)'),
@@ -62,6 +74,9 @@ def main():
                     ('firmware-address','mt7925_bridge.h','retry(Address,address_request(p,station_context_),-3);','retry(Status,{},-3);'),
                     ('station-channel','mt7925_bridge.h','if(reply.primary!=primary_ || reply.center!=primary_ || reply.width!=20)','if(reply.width!=20)'),
                     ('fixed-trial-channel','mt7925_bridge.h','if(fixed_channel_ && ch!=primary_)','if(fixed_channel_ && false)'),
+                    ('router-ack','mt7925_bridge.h','check_station=identity_;','check_station=true;'),
+                    ('router-fallback','mt7925_bridge.h','if(found==44 || found==149)primary_=found;','if(found)primary_=found;'),
+                    ('router-ssid','mt7925_station.h','if(matched || !std::equal(value.begin(),value.end(),ssid.begin(),ssid.end()))','if(matched)'),
                 ]
                 outcomes=[]
                 for name,file,old,new in mutations:
